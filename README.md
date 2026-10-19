@@ -102,6 +102,12 @@ run) can send `Authorization: Bearer <token>` to:
   This fixes titles and links cards that were added by name without a Steam
   match.
 
+## Credits
+
+The scroll in the icon (`favicon.svg`) is from [Phosphor Icons](https://phosphoricons.com),
+Copyright (c) 2023 Phosphor Icons, under the MIT License
+([full text](docs/phosphor-icons-LICENSE.txt)).
+
 ## License
 
 [MIT](LICENSE). Use it, change it and run it for anyone; keep the license
