@@ -29,8 +29,9 @@ what to get. Everything runs as one small Cloudflare Worker on the free plan.
 - **Works on its own, or inside [Yap](https://github.com/yesokcool/yap)**, where
   it opens next to your voice chat with everyone's mouse pointer on it.
 
-Editing uses one shared password, which is meant for a group of friends, not
-strangers. For example, someone who changes their name could vote twice.
+Editing uses one shared password, or only a name if you turn the password off
+(`OPEN_EDITING`). Either way it's meant for a group of friends, not strangers.
+For example, someone who changes their name could vote twice.
 
 ## Run your own
 
@@ -41,7 +42,7 @@ npm install
 cp wrangler.example.toml wrangler.toml
 npx wrangler login
 npx wrangler kv namespace create GAMES_KV        # put the id it prints into wrangler.toml
-npx wrangler secret put EDIT_PASSWORD             # the password your friends use to edit
+npx wrangler secret put EDIT_PASSWORD             # the password your friends use to edit (or set OPEN_EDITING, below)
 npx wrangler secret put ACTIVITY_SALT             # any long random string: openssl rand -hex 32
 npx wrangler kv key put board --path seed-board.example.json --binding GAMES_KV --remote   # a demo board to start from
 npm run deploy
@@ -58,7 +59,8 @@ does it.
 |---|---|---|
 | `[vars]` in `wrangler.toml` | `BOARD_TITLE` | The name at the top of the page and in link previews. Default: Questboard. |
 | | `BOARD_DESCRIPTION` | The link-preview text. |
-| Secret | `EDIT_PASSWORD` | **Required.** The password for editing and voting. |
+| | `OPEN_EDITING` | Set to `"true"` and nobody needs a password: anyone with the link edits and votes after typing a name. Every save keeps the version before it for 30 days and there's a weekly permanent backup, so a mess can be undone. |
+| Secret | `EDIT_PASSWORD` | The password for editing and voting. **Required** unless `OPEN_EDITING` is on. |
 | | `ACTIVITY_SALT` | Recommended. The key for visitors' anonymous tags. Without it, Activity shows names only. |
 | | `SUGGEST_TOKEN` | Optional. Turns on the agent [API](#api). |
 

@@ -1,6 +1,7 @@
 // Questboard: a shared co-op game backlog for a group of friends. The board
 // lives in KV ("board") and is edited on the site itself; saves need the
-// EDIT_PASSWORD secret. Steam prices and cover art are cached in KV ("steam")
+// EDIT_PASSWORD secret, or only a name when the OPEN_EDITING var is "true".
+// Steam prices and cover art are cached in KV ("steam")
 // by a daily cron. Every save keeps the previous version for 30 days
 // ("history:*"), and a weekly cron writes a permanent snapshot ("backup:*")
 // that nothing ever deletes. Votes on which games to buy and the Activity log
@@ -80,7 +81,13 @@ function page(env, url) {
   return PAGE.replace(/\{\{(TITLE|DESCRIPTION|ORIGIN)\}\}/g, (_, k) => esc(vars[k]));
 }
 
+// OPEN_EDITING = "true": anyone with the link edits and votes with only a name,
+// and the history and backups are the safety net. It has to be switched on;
+// a board with neither this nor EDIT_PASSWORD can't be edited at all.
+const openEditing = (env) => env.OPEN_EDITING === "true" || env.OPEN_EDITING === true;
+
 async function authorized(request, env) {
+  if (openEditing(env)) return true;
   const given = request.headers.get("X-Password") || "";
   const want = env.EDIT_PASSWORD || "";
   if (!want || given.length !== want.length) return false;
@@ -136,7 +143,7 @@ async function saveBoard(request, env) {
   let activity = null;
   if (changes.length) {
     const who = {
-      name: str(request.headers.get("X-Editor"), 30) || "Someone",
+      name: editorName(request) || "Someone",
       tag: await ipTag(request, env),
     };
     const at = next.savedAt;
@@ -150,6 +157,17 @@ async function saveBoard(request, env) {
   // Fetch prices/covers for any newly linked games so the editor sees them now.
   const steam = await refreshSteam(env, lanes);
   return json({ version: next.version, savedAt: next.savedAt, steam, activity });
+}
+
+// The page percent-encodes the name, since a header can't carry emoji or
+// non-Latin letters. A name sent as it is (an older page, curl) still works.
+function editorName(request) {
+  const raw = request.headers.get("X-Editor") || "";
+  try {
+    return str(decodeURIComponent(raw), 30);
+  } catch {
+    return str(raw, 30);
+  }
 }
 
 // ---- validation: only known fields, bounded sizes, safe URLs --------------

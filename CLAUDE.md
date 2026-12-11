@@ -23,10 +23,11 @@ about their own board. `private/` is gitignored and never published.
 
 ## Behavior worth knowing
 - **Trashed column:** there is always exactly one Trashed column (`id: trash`, `trash: true`), and it's always last. Deleting moves cards there with `fromLane`/`fromLaneName` so they can be restored. "Delete forever" and "Empty" exist only inside it.
-- **Activity:** the server diffs each save (`describeChanges`). Each entry has the editor's chosen name (`X-Editor`) and a 4-hex tag, an HMAC of the IP with `ACTIVITY_SALT`. There's no tag without the salt. One person's votes in a row merge into one line; taking a vote back within 15 minutes removes it from that line.
+- **Activity:** the server diffs each save (`describeChanges`). Each entry has the editor's chosen name (`X-Editor`, percent-encoded by the page) and a 4-hex tag, an HMAC of the IP with `ACTIVITY_SALT`. There's no tag without the salt. One person's votes in a row merge into one line; taking a vote back within 15 minutes removes it from that line.
 - **Prices:** columns with `showPrices` show them. `sortByDiscount` (an old name, kept for compatibility) sorts by **lowest current price**, with bigger discounts breaking ties and unpriced games last.
 - **Compat chip (warning only):** a game is fine if it's native Linux, OR Deck verified/playable, OR ProtonDB gold/platinum while Valve's SteamOS rating isn't "unsupported". Doubtful games get an amber "⚠️ Linux" chip. Trust ProtonDB over Valve. The only red label is ProtonDB "Borked". The daily cron refreshes ProtonDB for 30 apps per run, oldest first, to stay under the Workers subrequest cap.
-- **Votes** are keyed by the lowercased saved name and need the edit password.
+- **Votes** are keyed by the lowercased saved name.
+- **Who can edit:** saves and votes need the `EDIT_PASSWORD` secret (`X-Password`), unless the `OPEN_EDITING` var is `"true"`; then a name is all it takes. With neither, nothing can be edited. The page never asks for a password up front: it asks for a name once (`identify()`), and shows the password field only after the server answers 401.
 
 ## Inside Yap
 Yap serves this page on its own origin at `/board` and proxies the paths in its `BOARD_PATHS`. Two contracts with Yap:

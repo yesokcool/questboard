@@ -512,6 +512,7 @@ dialog::backdrop { background: rgba(0, 0, 0, 0.55); -webkit-backdrop-filter: blu
 dialog form { display: flex; flex-direction: column; gap: 16px; padding: 24px; }
 dialog h3 { margin: 0 0 2px; font-family: var(--font-display); font-weight: 700; font-size: 22px; letter-spacing: -0.025em; }
 .field { display: flex; flex-direction: column; gap: 7px; }
+.field[hidden] { display: none; }
 .field > span { font-size: 13px; font-weight: 500; color: var(--label-2); }
 .field small { color: var(--label-3); font-size: 12.5px; }
 input[type=text], input[type=password], input[type=url], select {
@@ -667,13 +668,13 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 
 <dialog id="pw-dlg">
   <form method="dialog" id="pw-form">
-    <h3>Sign in to save</h3>
-    <label class="field"><span>Your name</span><input type="text" id="pw-name" maxlength="30" autocomplete="nickname" placeholder="Shown in Activity"></label>
-    <label class="field"><span>Password</span><input type="password" id="pw" autocomplete="current-password" required></label>
+    <h3 id="pw-title">Who are you?</h3>
+    <label class="field"><span>Your name</span><input type="text" id="pw-name" maxlength="30" autocomplete="nickname" placeholder="Shown in Activity" required></label>
+    <label class="field" id="pw-field" hidden><span>Password</span><input type="password" id="pw" autocomplete="current-password"></label>
     <p class="error-msg" id="pw-err"></p>
     <div class="actions">
       <span class="spacer"></span>
-      <button type="button" class="btn" id="pw-cancel">Discard change</button>
+      <button type="button" class="btn" id="pw-cancel">Cancel</button>
       <button type="submit" class="btn primary">Save</button>
     </div>
   </form>
@@ -690,7 +691,13 @@ const COLORS = {
 const PW_KEY = "gk-password";
 const NAME_KEY = "gk-name";
 let activity = [];
-const getName = () => { try { return localStorage.getItem(NAME_KEY) || ""; } catch { return ""; } };
+// Your name (and the password, on a board that has one) are remembered in this
+// browser. Where the browser refuses to store them they last until the page closes.
+const kept = {};
+const recall = (key) => { try { return localStorage.getItem(key) || kept[key] || ""; } catch { return kept[key] || ""; } };
+const remember = (key, value) => { kept[key] = value; try { localStorage.setItem(key, value); } catch {} };
+const forget = (key) => { delete kept[key]; try { localStorage.removeItem(key); } catch {} };
+const getName = () => recall(NAME_KEY);
 
 let board = { version: 0, lanes: [] };
 let steam = { apps: {} };
@@ -1048,7 +1055,7 @@ function activityPanel() {
 function changeName(message) {
   const n = prompt(typeof message === "string" ? message : "Your name (shown in Activity):", getName());
   if (n == null) return;
-  try { localStorage.setItem(NAME_KEY, n.trim().slice(0, 30)); } catch {}
+  remember(NAME_KEY, n.trim().slice(0, 30));
   render();
 }
 setInterval(() => document.querySelectorAll(".feed-meta[data-at]").forEach((el) => {
@@ -1073,28 +1080,19 @@ function commit(mutate) {
 
 async function save() {
   if (saving || prompting) { again = true; return; }
-  let pw = null;
-  try { pw = localStorage.getItem(PW_KEY); } catch {}
-  if (!pw) {
-    prompting = true;
-    pw = await askPassword();
-    prompting = false;
-    if (!pw) { again = false; revert(); return; }
-  }
+  if (!getName() && !(await identify(false, "Discard change"))) { again = false; revert(); return; }
   saving = true;
   setState("Saving…");
+  let needPw = false;
   try {
     const r = await fetch("/api/board", {
       method: "PUT",
-      headers: { "Content-Type": "application/json", "X-Password": pw, "X-Editor": getName() },
+      // The name is percent-encoded: a header can't carry emoji or non-Latin letters as they are.
+      headers: { "Content-Type": "application/json", "X-Password": recall(PW_KEY), "X-Editor": encodeURIComponent(getName()) },
       body: JSON.stringify({ version: board.version, lanes: board.lanes, dismissed: board.dismissed || [] }),
     });
     const data = await r.json().catch(() => ({}));
-    if (r.status === 401) {
-      try { localStorage.removeItem(PW_KEY); } catch {}
-      saving = false;
-      return save();
-    }
+    if (r.status === 401) { needPw = true; return; }
     if (r.status === 409) {
       board = data.board;
       lastGood = null; again = false;
@@ -1115,8 +1113,16 @@ async function save() {
     setState("Not saved — click to retry", true);
   } finally {
     saving = false;
-    if (again) { again = false; save(); }
+    if (needPw) passwordThenSave();
+    else if (again) { again = false; save(); }
   }
+}
+
+// Only a board that has a password gets here: the server turned the save down.
+async function passwordThenSave() {
+  forget(PW_KEY);
+  if (await identify(true, "Discard change")) save();
+  else { again = false; revert(); }
 }
 $("save-state").addEventListener("click", () => { if ($("save-state").classList.contains("err") && lastGood) save(); });
 
@@ -1127,58 +1133,59 @@ function revert() {
   setState("");
 }
 
-function askPassword() {
+// Asks who's saving or voting. A name is all it takes; the password field
+// shows only after the server asked for one (a board with EDIT_PASSWORD).
+// Resolves true once there's a name (and a right password, when asked for).
+function identify(needPw, cancelLabel) {
+  if (prompting) return Promise.resolve(false);
+  prompting = true;
   return new Promise((resolve) => {
     const dlg = $("pw-dlg");
+    $("pw-title").textContent = needPw ? "Sign in to save" : "Who are you?";
+    $("pw-field").hidden = !needPw;
+    $("pw").required = needPw;
     $("pw").value = "";
     $("pw-name").value = getName();
+    $("pw-cancel").textContent = cancelLabel || "Cancel";
     $("pw-err").textContent = "";
     let done = false;
-    const finish = (v) => { if (done) return; done = true; dlg.close(); resolve(v); };
+    const finish = (ok) => { if (done) return; done = true; prompting = false; dlg.close(); resolve(ok); };
     $("pw-form").onsubmit = async (ev) => {
       ev.preventDefault();
-      const pw = $("pw").value;
-      const r = await fetch("/api/login", { method: "POST", headers: { "X-Password": pw } });
-      if (!r.ok) { $("pw-err").textContent = "Wrong password."; return; }
-      try {
-        localStorage.setItem(PW_KEY, pw);
-        localStorage.setItem(NAME_KEY, $("pw-name").value.trim());
-      } catch {}
-      finish(pw);
+      const name = $("pw-name").value.trim().slice(0, 30);
+      if (!name) { $("pw-err").textContent = "Type a name."; return; }
+      if (needPw) {
+        const pw = $("pw").value;
+        const r = await fetch("/api/login", { method: "POST", headers: { "X-Password": pw } }).catch(() => null);
+        if (!r || !r.ok) { $("pw-err").textContent = r && r.status === 401 ? "Wrong password." : "Couldn't check the password. Try again."; return; }
+        remember(PW_KEY, pw);
+      }
+      remember(NAME_KEY, name);
+      finish(true);
     };
-    $("pw-cancel").onclick = () => finish(null);
-    dlg.onclose = () => finish(null);
+    $("pw-cancel").onclick = () => finish(false);
+    dlg.onclose = () => finish(false);
     dlg.showModal();
+    (needPw && getName() ? $("pw") : $("pw-name")).focus();
   });
 }
 
 // ---- voting --------------------------------------------------------------
 // Votes save on their own (not through the board's save), so voting never
 // clashes with someone editing the board at the same time.
-async function voterAuth() {
-  let pw = null;
-  try { pw = localStorage.getItem(PW_KEY); } catch {}
-  if (!pw) {
-    if (prompting) return null;
-    prompting = true;
-    pw = await askPassword();
-    prompting = false;
-    if (!pw) return null;
-  }
-  if (!getName()) changeName("Your name (shows next to your vote):");
-  return getName() ? pw : null;
-}
+const voterReady = async () => !!getName() || identify(false);
 
-async function postVote(path, pw, payload) {
+async function postVote(path, payload, retried) {
   const r = await fetch(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "X-Password": pw },
+    headers: { "Content-Type": "application/json", "X-Password": recall(PW_KEY) },
     body: JSON.stringify({ ...payload, name: getName() }),
   });
   const data = await r.json().catch(() => ({}));
   if (r.status === 401) {
-    try { localStorage.removeItem(PW_KEY); } catch {}
-    throw new Error("wrong password, vote again to sign in");
+    forget(PW_KEY);
+    if (!retried && (await identify(true))) return postVote(path, payload, true);
+    throw new Error("this board needs its password");
   }
   if (!r.ok) throw new Error(data.error || `error ${r.status}`);
   return data;
@@ -1187,15 +1194,14 @@ async function postVote(path, pw, payload) {
 const voteBusy = new Set();
 async function toggleVote(it) {
   if (voteBusy.has(it.id)) return;
-  const pw = await voterAuth();
-  if (!pw) return;
+  if (!(await voterReady())) return;
   const me = getName(), on = !iVoted(it), before = votes;
   const others = votersOf(it).filter((n) => voteKey(n) !== voteKey(me));
   votes = { ...votes, [it.id]: on ? [...others, me] : others };
   voteBusy.add(it.id);
   render();
   try {
-    const data = await postVote("/api/vote", pw, { id: it.id, on });
+    const data = await postVote("/api/vote", { id: it.id, on });
     votes = data.votes || {};
     if (data.activity) activity = data.activity;
   } catch (e) {
@@ -1210,10 +1216,9 @@ async function toggleVote(it) {
 async function newVote() {
   const n = votedItems().reduce((a, [, c]) => a + c, 0);
   if (!confirm(`Start a new vote? This clears all ${n} vote${n === 1 ? "" : "s"} for everyone.`)) return;
-  const pw = await voterAuth();
-  if (!pw) return;
+  if (!(await voterReady())) return;
   try {
-    const data = await postVote("/api/vote/reset", pw, {});
+    const data = await postVote("/api/vote/reset", {});
     votes = data.votes || {};
     voteRound = data.round || voteRound;
     if (data.activity) activity = data.activity;

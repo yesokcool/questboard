@@ -9,6 +9,8 @@ workers_dev = false
 
 [vars]
 BOARD_TITLE = "Questboard"
+# Let anyone with the link edit and vote with only a name, no password (see README.md).
+# OPEN_EDITING = "true"
 # BOARD_DESCRIPTION = "Our co-op backlog: what we're playing, what's on sale, and what didn't survive contact."
 
 [triggers]
