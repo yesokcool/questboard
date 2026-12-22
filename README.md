@@ -21,8 +21,10 @@ what to get. Everything runs as one small Cloudflare Worker on the free plan.
 - **Activity.** A log of every change, with who made it. Visitors get a short
   anonymous tag, a keyed hash of their IP. Raw IPs are never stored.
 - **Safe to edit.** Deleted cards go to a Trashed column you can restore from.
-  Every save is kept for 30 days, a weekly snapshot is kept forever, and two
-  people saving at once can't overwrite each other.
+  Every save is kept for 30 days and a weekly snapshot is kept forever. If
+  someone else saved while you were editing, your save is refused and you get
+  their version to redo your change on. Two saves within the same moment, or
+  before Cloudflare KV shows the first one everywhere, can still lose one.
 - Dark and light themes, and three densities.
 - **Optional:** an API an AI agent can use to suggest games and fix titles (see
   [API](#api)).
