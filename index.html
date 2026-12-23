@@ -738,9 +738,9 @@ function normalize() {
 const trashLane = () => board.lanes.find((l) => l.trash);
 const realLanes = () => board.lanes.filter((l) => !l.trash);
 function moveItem(item, src, dest, index) {
-  src.items.splice(src.items.indexOf(item), 1);
   if (dest.trash && !src.trash) { item.fromLane = src.id; item.fromLaneName = src.name; }
   if (!dest.trash) { delete item.fromLane; delete item.fromLaneName; }
+  src.items.splice(src.items.indexOf(item), 1); // after dest was looked at: a column that's gone must not take the card with it
   if (dest.trash && index == null) index = 0; // newest trash on top
   if (index == null || index < 0) dest.items.push(item); else dest.items.splice(index, 0, item);
 }
@@ -1345,14 +1345,21 @@ function openItem(id, laneId) {
   $("f-cover").value = it.cover || "";
   $("f-search").value = "";
   $("f-results").replaceChildren();
-  $("f-lane").replaceChildren(...board.lanes.map((l) => h("option", { value: l.id }, l.trash ? "Trashed" : l.name)));
-  $("f-lane").value = found ? found.lane.id : laneId;
+  fillLanes(found ? found.lane.id : laneId);
   $("f-delete").hidden = !id;
   $("f-delete").textContent = found?.lane.trash ? "Delete forever" : "Move to trash";
   renderLinked();
   $("item-dlg").showModal();
   if (!id) $("f-title").focus();
 }
+
+// An empty message is no message; any other holds back Save until a column is picked.
+function fillLanes(laneId, message = "") {
+  $("f-lane").replaceChildren(...board.lanes.map((l) => h("option", { value: l.id }, l.trash ? "Trashed" : l.name)));
+  $("f-lane").value = laneId;
+  $("f-lane").setCustomValidity(message);
+}
+$("f-lane").addEventListener("change", () => $("f-lane").setCustomValidity(""));
 
 function renderLinked() {
   $("f-linked").replaceChildren(...editing.steam.map((a) =>
@@ -1399,6 +1406,17 @@ $("item-form").addEventListener("submit", (e) => {
   };
   const url = $("f-url").value.trim(), cover = $("f-cover").value.trim();
   const laneId = $("f-lane").value;
+  // While the dialog was open, someone else's board can have come in without the
+  // column or the card. The dialog keeps what was typed until there's a place for it.
+  if (!board.lanes.some((l) => l.id === laneId)) {
+    fillLanes("", "That column isn't on the board anymore. Pick another one.");
+    $("f-lane").reportValidity();
+    return;
+  }
+  if (editing.id && !findItem(editing.id)) {
+    if (!confirm(`"${title}" isn't on the board anymore. Add it again?`)) return;
+    editing.id = null;
+  }
   const id = editing.id;
   $("item-dlg").close();
   commit(() => {
@@ -1420,6 +1438,7 @@ $("item-form").addEventListener("submit", (e) => {
 $("f-cancel").onclick = () => $("item-dlg").close();
 $("f-delete").onclick = () => {
   const f = findItem(editing.id);
+  if (!f) { $("item-dlg").close(); return; } // someone else deleted it already
   if (f.lane.trash) {
     if (!confirm(`Permanently delete "${f.item.title}"? This can't be undone from the site.`)) return;
     $("item-dlg").close();
@@ -1469,6 +1488,7 @@ $("lane-form").addEventListener("submit", (e) => {
 });
 const moveLane = (d) => {
   const i = board.lanes.findIndex((l) => l.id === laneEdit.id), j = i + d;
+  if (i < 0) { $("lane-dlg").close(); return; } // someone else deleted it
   if (j < 0 || j >= realLanes().length) return;
   $("lane-dlg").close();
   commit(() => { const [l] = board.lanes.splice(i, 1); board.lanes.splice(j, 0, l); });
@@ -1478,6 +1498,7 @@ $("l-right").onclick = () => moveLane(1);
 $("l-cancel").onclick = () => $("lane-dlg").close();
 $("l-delete").onclick = () => {
   const lane = board.lanes.find((l) => l.id === laneEdit.id);
+  if (!lane) { $("lane-dlg").close(); return; } // someone else deleted it already
   const msg = lane.items.length
     ? `Delete the "${lane.name}" column? Its ${lane.items.length} game(s) will move to Trashed.`
     : `Delete the "${lane.name}" column?`;
