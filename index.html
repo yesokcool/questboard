@@ -744,6 +744,8 @@ function moveItem(item, src, dest, index) {
   if (dest.trash && index == null) index = 0; // newest trash on top
   if (index == null || index < 0) dest.items.push(item); else dest.items.splice(index, 0, item);
 }
+// Games turned down for good: the AI picks skip them. Adding one by hand still works.
+const dismiss = (items) => (board.dismissed ||= []).push(...items.map(({ title, steam }) => ({ title, steam })));
 function restore(item) {
   const dest = realLanes().find((l) => l.id === item.fromLane) || realLanes()[0];
   moveItem(item, trashLane(), dest);
@@ -949,7 +951,7 @@ function card(it, lane) {
       h("button", { type: "button", class: "pass", onclick: () => commit(() => {
         const f = findItem(it.id);
         f.lane.items.splice(f.i, 1);
-        (board.dismissed ||= []).push({ title: it.title, steam: it.steam });
+        dismiss([it]);
       }) }, "Remove")) : null,
     lane.trash ? h("button", { class: "restore", type: "button", onclick: () => commit(() => restore(it)) }, "Restore") : null,
     h("button", { class: "edit", type: "button", title: "Edit", "aria-label": `Edit ${it.title}`, onclick: () => openItem(it.id) }, "✎"));
@@ -1442,7 +1444,7 @@ $("f-delete").onclick = () => {
   if (f.lane.trash) {
     if (!confirm(`Permanently delete "${f.item.title}"? This can't be undone from the site.`)) return;
     $("item-dlg").close();
-    commit(() => f.lane.items.splice(f.i, 1));
+    commit(() => dismiss(f.lane.items.splice(f.i, 1)));
   } else {
     $("item-dlg").close();
     commit(() => moveItem(f.item, f.lane, trashLane()));
@@ -1451,7 +1453,7 @@ $("f-delete").onclick = () => {
 function emptyTrash() {
   const t = trashLane();
   if (!confirm(`Permanently delete all ${t.items.length} game(s) in Trashed? This can't be undone from the site.`)) return;
-  commit(() => { t.items = []; });
+  commit(() => { dismiss(t.items); t.items = []; });
 }
 
 // ---- lane dialog ---------------------------------------------------------
