@@ -174,6 +174,34 @@ test("a city where KV still shows the board from before a backup was put back ca
   for (const city of ["dallas", "chicago"]) assert.ok(!titles(await b.load({ city })).includes("mess"), city);
 });
 
+test("something in KV that isn't a board doesn't take the board down", async () => {
+  const b = await start();
+  await b.save(add(await b.load(), game("fine")));
+  await until(async () => (await b.inKv()).version === 58);
+  for (const bad of ['{"version":99,"lanes":[{"id"', "[]", '{"version":99}', '{"version":99,"lanes":[{}]}']) {
+    await b.kv.put("board", bad);
+    assert.ok(titles(await b.load()).includes("fine"), bad);
+  }
+  assert.equal((await b.save(add(await b.load(), game("more")))).status, 200);
+  assert.ok(titles(await until(() => b.inKv().then((c) => c.version === 59 && c))).includes("more"));
+});
+
+test("a damaged board on the first visit is left alone, and isn't shown as an empty one", async () => {
+  const b = await start({ board: null });
+  await b.kv.put("board", "{oops");
+  assert.equal((await b.call("/api/board")).status, 500);
+  assert.equal((await b.save({ version: 0, lanes: [] })).status, 500);
+  await wait(2500);
+  assert.equal(await b.kv.get("board"), "{oops");
+});
+
+test("a board without a version, typed by hand or very old, can be edited", async () => {
+  const { version, savedAt, dismissed, ...old } = seed();
+  const b = await start({ board: old });
+  assert.equal((await b.save(add(await b.load(), game("new")))).status, 200);
+  assert.deepEqual(titles(await b.load()), ["Game 1", "Game 2", "new", "Game 3"]);
+});
+
 test("with KV turning writes down, saves are stored and the copy follows later", async () => {
   const b = await start();
   await b.call("/test/kv-down");

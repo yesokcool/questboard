@@ -105,15 +105,28 @@ async function authorized(request, env) {
 // after an older worker.js ran for a while, or when someone put a backup back by
 // hand. If the object can't be reached, KV's copy is what there is to show.
 async function currentBoard(env, reading = readLive(env)) {
-  const [{ board }, copy] = await Promise.all([reading, env.GAMES_KV.get("board", "json")]);
+  const [{ board }, text] = await Promise.all([reading, env.GAMES_KV.get("board")]);
+  const copy = parseBoard(text);
+  if (text && !copy && !board) throw new Error("what KV has as the board isn't one"); // never pass that off as an empty board
   if (!newer(copy, board)) return board || { version: 0, lanes: [] };
   return votesDO(env).adopt(copy).catch(() => copy);
+}
+
+// null for something that isn't a board, like a file cut short while a backup is
+// put back by hand. The object's own board goes on, and the next save replaces it.
+function parseBoard(text) {
+  let b = null;
+  try {
+    b = JSON.parse(text);
+  } catch {}
+  const ok = Array.isArray(b?.lanes) && b.lanes.every((l) => Array.isArray(l?.items));
+  return ok ? { ...b, version: Number(b.version) || 0 } : null;
 }
 
 // A backup put back has the higher version. An older worker.js can count from a
 // lower one, when the last saves here never reached KV; its saves are the later ones.
 const newer = (copy, board) =>
-  !!copy && (!board || (copy.version || 0) > board.version || (copy.savedAt || "") > (board.savedAt || ""));
+  !!copy && (!board || copy.version > board.version || (copy.savedAt || "") > (board.savedAt || ""));
 
 async function getBoard(env) {
   const reading = readLive(env);
@@ -420,7 +433,7 @@ export class Votes extends DurableObject {
     if (!newer(copy, board)) return board;
     if (board) {
       const later = (copy.savedAt || "") > (board.savedAt || "");
-      copy = { ...copy, version: Math.max(copy.version || 0, board.version + 1), savedAt: later ? copy.savedAt : new Date().toISOString() };
+      copy = { ...copy, version: Math.max(copy.version, board.version + 1), savedAt: later ? copy.savedAt : new Date().toISOString() };
     }
     const stored = this.ctx.storage.put(board ? { board: copy, [historyKey(board)]: board } : { board: copy });
     if (board) this.copySoon(alarm);
@@ -439,7 +452,7 @@ export class Votes extends DurableObject {
   async alarm() {
     let again = 0;
     try {
-      const copy = await this.env.GAMES_KV.get("board", "json");
+      const copy = parseBoard(await this.env.GAMES_KV.get("board"));
       const board = await this.adopt(copy);
       if (copy && historyKey(copy) !== historyKey(board) && !(await this.ctx.storage.get(historyKey(copy)))) {
         await this.env.GAMES_KV.put(historyKey(copy), JSON.stringify(copy), { expirationTtl: HISTORY_TTL });
