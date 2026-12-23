@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, test } from "node:test";
 import { game, inTrash, lane, seed, startBoard, titles, until, wait } from "./board.mjs";
 
@@ -255,6 +256,27 @@ test("the monthly picks and the tidy don't undo a save made at the same moment",
   const { activity } = await b.call("/api/board");
   assert.equal(activity.filter((e) => e.name === "Weekly picks" && /^suggested/.test(e.text)).length, 10);
   assert.equal(activity.filter((e) => e.name === "AI tidy" && /^renamed/.test(e.text)).length, 10);
+});
+
+test("the picks skip a game that's on the board or was turned down, in any script, and no other", async () => {
+  const board = { ...seed(), dismissed: [{ title: "Ведьмак 3", steam: [] }, { title: "Turned Down", steam: ["31337"] }] };
+  board.lanes[0].items.push(...["원신", "Pokémon Légendes", "Baldur's Gate 3", "ELDEN RING 艾尔登法环", "龍が如く7", "???"].map((t) => game(t)));
+  const b = await start({ board });
+  const pick = async (...picks) => {
+    const items = picks.map(([title, steam], i) => ({ title, steam: steam || String(5000 + i) }));
+    const r = await b.call("/api/suggestions", { method: "POST", token: "test", body: { items } });
+    return [r.added.map((i) => i.title), r.skipped];
+  };
+  const there = ["원신!", "POKÉMON LÉGENDES", "Baldurs Gate 3™", "Elden Ring", "龍が如く 7", "ведьмак 3", "turned down"];
+  assert.deepEqual(await pick(...there.map((t) => [t]), ["Another name", "31337"]), [[], [...there, "Another name"]]);
+  const fresh = ["モンスターハンター", "ペルソナ7", "Сталкер 3", "ELDEN RING NIGHTREIGN", "!!!"];
+  assert.deepEqual(await pick(...fresh.map((t) => [t])), [fresh, []]);
+});
+
+test("the page and the server compare titles the same way", () => {
+  const [page, server] = ["index.html", "worker.js"].map((f) =>
+    /const norm = [\s\S]*?\n}\n/.exec(readFileSync(new URL(`../${f}`, import.meta.url), "utf8"))[0]);
+  assert.equal(page, server);
 });
 
 test("two Steam games added in a row both keep their price", async () => {

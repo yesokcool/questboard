@@ -1529,10 +1529,21 @@ document.querySelectorAll(".segmented button").forEach((b) => b.addEventListener
 // Paste a Steam link or type a name: Steam matches add with Steam's own title;
 // anything else goes in as "pending" for the next AI tidy to look up.
 const cleanTitle = (s) => s.replace(/[™®©]/g, "").replace(/\s+/g, " ").trim().slice(0, 200);
-const normTitle = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+// Two titles are one game when they have the same a-z and 0-9. Letters and digits
+// of other scripts decide when both titles have them, or when there's no a-z or
+// 0-9 to go by. worker.js has a copy of norm and sameTitle.
+const norm = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+const NOT_OTHER_SCRIPT = /[^\p{L}\p{M}\p{Nd}]|[\p{Script=Latin}\p{Script=Inherited}0-9]/gu;
+function sameTitle(a, b) {
+  const latin = norm(a);
+  if (latin !== norm(b)) return false;
+  const [x, y] = [a, b].map((t) => String(t || "").trim().toLowerCase())
+    .map((s) => s.replace(NOT_OTHER_SCRIPT, "") || (latin ? "" : s));
+  return x === y || (!!latin && (!x || !y));
+}
 function whereIs(appid, title) {
   for (const l of board.lanes) for (const it of l.items)
-    if ((appid && it.steam.includes(appid)) || (title && normTitle(it.title) === normTitle(title))) return l.trash ? "Trashed" : l.name;
+    if ((appid && it.steam.includes(appid)) || (title && sameTitle(it.title, title))) return l.trash ? "Trashed" : l.name;
   return null;
 }
 function guessTitle(q) {

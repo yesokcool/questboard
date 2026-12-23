@@ -285,7 +285,18 @@ function cleanDismissed(list) {
 
 // ---- weekly suggestions (posted by the scheduled research agent) ------------
 
+// Two titles are one game when they have the same a-z and 0-9. Letters and digits
+// of other scripts decide when both titles have them, or when there's no a-z or
+// 0-9 to go by. index.html has a copy of norm and sameTitle.
 const norm = (t) => String(t || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+const NOT_OTHER_SCRIPT = /[^\p{L}\p{M}\p{Nd}]|[\p{Script=Latin}\p{Script=Inherited}0-9]/gu;
+function sameTitle(a, b) {
+  const latin = norm(a);
+  if (latin !== norm(b)) return false;
+  const [x, y] = [a, b].map((t) => String(t || "").trim().toLowerCase())
+    .map((s) => s.replace(NOT_OTHER_SCRIPT, "") || (latin ? "" : s));
+  return x === y || (!!latin && (!x || !y));
+}
 
 async function addSuggestions(request, env) {
   const auth = request.headers.get("Authorization") || "";
@@ -305,7 +316,7 @@ async function addSuggestions(request, env) {
       // resolve on Steam if the agent didn't give an app id
       const r = await fetch(`https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(title)}&cc=us&l=en`)
         .then((r) => r.json()).catch(() => ({}));
-      const hit = (r.items || []).find((i) => norm(i.name) === norm(title)) || (r.items || [])[0];
+      const hit = (r.items || []).find((i) => sameTitle(i.name, title)) || (r.items || [])[0];
       if (hit) id = String(hit.id);
     }
     wanted.push({ title, id, why: str(w.why, 400) });
@@ -315,17 +326,17 @@ async function addSuggestions(request, env) {
   const saved = await editBoard(env, "Weekly picks", ({ lanes, dismissed }) => {
     added = []; skipped = [];
     const knownIds = new Set([...lanes.flatMap((l) => l.items.flatMap((i) => i.steam)), ...dismissed.flatMap((d) => d.steam)]);
-    const knownTitles = new Set([...lanes.flatMap((l) => l.items.map((i) => norm(i.title))), ...dismissed.map((d) => norm(d.title))]);
+    const knownTitles = [...lanes.flatMap((l) => l.items), ...dismissed].map((i) => i.title);
     inbox = lanes.find((l) => !l.trash && norm(l.name) === "inbox") || lanes.find((l) => !l.trash);
     if (!inbox) return null;
     const at = new Date().toISOString();
     for (const { title, id, why } of wanted) {
-      if ((id && knownIds.has(id)) || knownTitles.has(norm(title))) { skipped.push(title); continue; }
+      if ((id && knownIds.has(id)) || knownTitles.some((t) => sameTitle(t, title))) { skipped.push(title); continue; }
       const item = { id: crypto.randomUUID().slice(0, 12), title, steam: id ? [id] : [], tags: [], suggested: true, suggestedAt: at };
       if (why) item.why = why;
       inbox.items.unshift(item);
       if (id) knownIds.add(id);
-      knownTitles.add(norm(title));
+      knownTitles.push(title);
       added.push(item);
     }
     return added.length ? added.map((i) => `suggested “${i.title}”`) : null;
