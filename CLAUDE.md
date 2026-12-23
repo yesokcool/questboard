@@ -11,14 +11,18 @@ about their own board. `private/` is gitignored and never published.
 - `index.html`: the whole client (vanilla JS + CSS, inline, no build step). The Worker imports it as text and fills in `{{TITLE}}`, `{{DESCRIPTION}}` and `{{ORIGIN}}` per request (`page()` in `worker.js`).
 - `wrangler.example.toml`: the template; each board's `wrangler.toml` is gitignored.
 - `seed-board.example.json`: the demo board.
+- `test/`: `npm test`. `cloudflare.js` runs the Worker with KV's real limits (one write a second per key, other cities seeing old values), which a local copy doesn't have, and a made-up Steam.
 
 ## Data
+- **The board lives in the Durable Object** (`board`: lanes, cards, `version`, `dismissed`), which compares a save's version and writes it in one step. Read it with `currentBoard()` and change it with `Votes.save()` only, never from KV.
 - KV `GAMES_KV`:
-  - `board` (lanes, cards, `version`, `dismissed`) and `steam` (price/cover/compat cache);
+  - `board`: a copy, written by the object's alarm a moment after a save (KV takes one write a second per key). It counts only when its `version` is higher than the object's: a board from before the object kept it, saves made by an older `worker.js` after a rollback, or a backup put back by hand;
+  - `steam` (price/cover/compat cache);
   - `history:*` (every previous save, 30-day TTL) and `backup:*` (weekly, permanent);
   - `thumbs` + `thumb:<appid>` (optional small covers) and `img:*` (optional icons and link-preview image).
-- Durable Object `Votes` (one instance, `idFromName("board")`): `votes`, `round`, `rounds` (last 20, for manual undo) and `activity` (last 400).
+- Durable Object `Votes` (one instance, `idFromName("board")`): `board`, `history:*` (versions waiting to be copied to KV), `votes`, `round`, `rounds` (last 20, for manual undo) and `activity` (last 400).
 - Saves send the board's current `version`. A stale one gets **409**: reload and retry, never force.
+- `npm run deploy` updates the object's code immediately. By default it may keep running the old code for five minutes, and saves fail while the Worker and the object don't match.
 - `cleanLanes()` keeps only known fields with bounded sizes. A new card or column field must be added there, or saves drop it.
 
 ## Behavior worth knowing
@@ -40,6 +44,7 @@ A new path the page calls must be added to Yap's `BOARD_PATHS` too, and to the R
 
 ## Testing locally
 ```sh
+npm test
 npx wrangler kv key put board --path seed-board.example.json --binding GAMES_KV --local --persist-to <dir> -c wrangler.example.toml
 npx wrangler dev -c wrangler.example.toml --persist-to <dir> --test-scheduled --var EDIT_PASSWORD:test --port 8790
 curl "http://localhost:8790/__scheduled?cron=0+11+*+*+*"     # run the daily Steam refresh

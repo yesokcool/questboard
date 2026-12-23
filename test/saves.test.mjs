@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { game, inTrash, lane, seed, startBoard, titles, until, wait } from "./board.mjs";
+
+const running = [];
+const start = async (opts) => { const b = await startBoard(opts); running.push(b); return b; };
+after(() => Promise.all(running.map((b) => b.stop())));
+
+const add = (board, item) => { const c = structuredClone(board); c.lanes[0].items.push(item); return c; };
+const without = (board, id) => { const c = structuredClone(board); for (const l of c.lanes) l.items = l.items.filter((i) => i.id !== id); return c; };
+const move = (board, id, to) => {
+  const it = board.lanes.flatMap((l) => l.items).find((i) => i.id === id);
+  const c = without(board, id);
+  c.lanes.find((l) => l.id === to).items.push(it);
+  return c;
+};
+const codes = (...rs) => rs.map((r) => r.status).sort().join();
+
+test("thirty pairs of saves at the same moment: one is stored, the other is told", async () => {
+  const b = await start({ vars: { ANY_RATE: "yes" } });
+  for (let i = 0; i < 30; i++) {
+    const at = await b.load();
+    const mine = { A: add(at, game(`a${i}`)), B: add(at, game(`b${i}`)) };
+    const [a, z] = await Promise.all([b.save(mine.A, { name: "A" }), b.save(mine.B, { name: "B" })]);
+    assert.equal(codes(a, z), "200,409", `pair ${i}`);
+    const [won, lost, told] = a.status === 200 ? ["a", "b", z] : ["b", "a", a];
+    assert.ok(titles(await b.load()).includes(won + i), `pair ${i}: the stored one is there`);
+    assert.ok(titles(told.board).includes(won + i), `pair ${i}: the other is given the stored version`);
+    assert.equal((await b.save(add(told.board, game(lost + i)))).status, 200, `pair ${i}: and redoes the change on it`);
+  }
+  const end = await b.load();
+  assert.equal(end.version, 57 + 60);
+  assert.equal(titles(end).length, 3 + 60);
+  const { activity } = await b.call("/api/board");
+  assert.equal(activity.filter((e) => /^added/.test(e.text)).length, 60);
+});
+
+test("a save against votes, deletes and restores at the same moment", async () => {
+  const b = await start({ vars: { ANY_RATE: "yes" } });
+  for (let i = 0; i < 10; i++) {
+    // votes don't clash with a save, or with each other
+    let at = await b.load();
+    const [s, ...v] = await Promise.all([
+      b.save(add(at, game(`v${i}`))),
+      b.vote("g1", true, `Ann ${i}`), b.vote("g1", true, `Bo ${i}`), b.vote("g3", true, `Cy ${i}`),
+    ]);
+    assert.equal(codes(s, ...v), "200,200,200,200");
+    const { votes } = await b.call("/api/votes");
+    assert.equal(votes.g1.length, 2 * (i + 1));
+    assert.equal(votes.g3.length, i + 1);
+
+    // one adds while the other trashes, restores, then deletes forever
+    for (const change of [(x) => move(x, `v${i}`, "trash"), (x) => move(x, `v${i}`, "inbox"), (x) => without(x, `v${i}`)]) {
+      at = await b.load();
+      const other = change(at), extra = `x${i}-${at.version}`;
+      const [p, q] = await Promise.all([b.save(add(at, game(extra))), b.save(other)]);
+      assert.equal(codes(p, q), "200,409");
+      const now = await b.load();
+      assert.deepEqual([titles(now), inTrash(now)], p.status === 200
+        ? [titles(add(at, game(extra))), inTrash(at)]
+        : [titles(other), inTrash(other)]);
+      if (p.status === 200) assert.equal((await b.save(change(now))).status, 200);
+    }
+  }
+});
+
+test("two cities: the other person's change is there right away, and a save can't undo it", async () => {
+  const b = await start({ staleMs: 60000 });
+  await b.load({ city: "chicago" });
+  await b.save(add(await b.load({ city: "dallas" }), game("from Dallas")), { city: "dallas" });
+  const there = await b.load({ city: "chicago" });
+  assert.ok(titles(there).includes("from Dallas"));
+  await b.save(add(there, game("from Chicago")), { city: "chicago" });
+  const now = titles(await b.load({ city: "dallas" }));
+  assert.ok(now.includes("from Dallas") && now.includes("from Chicago"));
+  assert.equal((await b.vote("from Chicago", true, "Ann")).status, 200);
+});
+
+test("a run of quick edits is stored, and KV catches up with every version", async () => {
+  const b = await start();
+  const at = await b.load();
+  for (let i = 0; i < 6; i++) {
+    at.lanes[0].items.push(game(`quick ${i}`));
+    const r = await b.save(at);
+    assert.equal(r.status, 200);
+    at.version = r.version;
+  }
+  const copy = await until(async () => { const c = await b.inKv(); return c.version === 63 && c; });
+  assert.deepEqual(copy, await b.load());
+  const kept = await until(async () => { const { keys } = await b.kv.list({ prefix: "history:" }); return keys.length === 6 && keys; });
+  assert.deepEqual(kept.map((k) => k.name.split(":v")[1]).sort(), ["57", "58", "59", "60", "61", "62"]);
+  assert.ok(kept.every((k) => k.expiration > Date.now() / 1000 + 29 * 86400));
+});
+
+for (const [first, go] of [
+  ["looking at it", async (b) => { assert.equal((await b.load()).version, 57); return 57; }],
+  ["a save from a page that was already open", async (b) => { assert.equal((await b.save(add(seed(), game("new")))).status, 200); return 58; }],
+  ["a save from an old version", async (b) => { const r = await b.save(add(seed(41), game("new"))); assert.equal(r.status, 409); assert.equal(r.board.version, 57); return 57; }],
+  ["a vote", async (b) => { assert.equal((await b.vote("g3", true, "Ann")).status, 200); return 57; }],
+  ["twenty at once", async (b) => {
+    const rs = await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? b.call("/api/board") : b.save(add(seed(), game("new"))))));
+    assert.equal(rs.filter((r) => r.status === 409).length, 9);
+    return 58;
+  }],
+]) {
+  test(`a board that was in KV comes over by itself, the first thing being ${first}`, async () => {
+    const b = await start();
+    const version = await go(b);
+    const now = await b.load();
+    assert.equal(now.version, version);
+    assert.deepEqual(titles(now).filter((t) => t !== "new"), ["Game 1", "Game 2", "Game 3"]);
+  });
+}
+
+test("going back to the worker.js before this, and forward again, loses nothing", async () => {
+  const b = await start();
+  await b.save(add(await b.load(), game("before")));
+  // what it reads
+  const old = await until(async () => { const c = await b.inKv(); return c.version === 58 && c; });
+  assert.ok(titles(old).includes("before"));
+  // what it writes: straight to KV
+  await b.kv.put("board", JSON.stringify({ ...add(old, game("meanwhile")), version: 59 }));
+  const now = await b.load();
+  assert.equal(now.version, 59);
+  assert.equal((await b.save(add(now, game("after")))).status, 200);
+  assert.deepEqual(titles(await b.load()), ["Game 1", "Game 2", "before", "meanwhile", "after", "Game 3"]);
+});
+
+test("a backup put back by hand with a higher version is the board, and what it replaced is kept", async () => {
+  const b = await start();
+  await b.save(without(await b.load(), "g1"));
+  await until(async () => (await b.inKv()).version === 58);
+  await b.kv.put("board", JSON.stringify(seed(100)));
+  const now = await b.load();
+  assert.equal(now.version, 100);
+  assert.ok(titles(now).includes("Game 1"));
+  await until(async () => (await b.kv.list({ prefix: "history:" })).keys.some((k) => k.name.endsWith(":v58")));
+});
+
+test("with KV turning writes down, saves are stored and the copy follows later", async () => {
+  const b = await start();
+  await b.call("/test/kv-down");
+  assert.equal((await b.save(add(await b.load(), game("kept")))).status, 200);
+  await wait(2500);
+  assert.equal((await b.inKv()).version, 57);
+  assert.ok(titles(await b.load()).includes("kept"));
+  await b.call("/test/kv-up");
+  assert.equal((await b.save(add(await b.load(), game("also")))).status, 200);
+  await until(async () => (await b.inKv()).version === 59);
+  await until(async () => (await b.kv.list({ prefix: "history:" })).keys.length === 2);
+});
+
+test("the monthly picks and the tidy don't undo a save made at the same moment", async () => {
+  const b = await start({ vars: { ANY_RATE: "yes" } });
+  for (let i = 0; i < 10; i++) {
+    const at = await b.load();
+    const [mine, picks, tidy] = await Promise.all([
+      b.save(add(at, game(`mine${i}`))),
+      b.call("/api/suggestions", { method: "POST", token: "test", body: { items: [{ title: `Pick ${i}`, steam: String(1000 + i), why: "fun" }] } }),
+      b.call("/api/tidy", { method: "POST", token: "test", body: { updates: [{ id: "g1", title: `Tidied ${i}` }] } }),
+    ]);
+    assert.equal(codes(picks, tidy), "200,200");
+    assert.equal(picks.added.length, 1);
+    const now = titles(await b.load());
+    assert.ok(now.includes(`Pick ${i}`) && now.includes(`Tidied ${i}`));
+    assert.equal(now.includes(`mine${i}`), mine.status === 200);
+  }
+  const { activity } = await b.call("/api/board");
+  assert.equal(activity.filter((e) => e.name === "Weekly picks" && /^suggested/.test(e.text)).length, 10);
+  assert.equal(activity.filter((e) => e.name === "AI tidy" && /^renamed/.test(e.text)).length, 10);
+});
+
+test("two Steam games added in a row both keep their price", async () => {
+  const b = await start();
+  const at = await b.load();
+  for (const id of ["111", "222"]) {
+    at.lanes[0].items.push({ ...game(id), steam: [id] });
+    const r = await b.save(at);
+    assert.equal(r.status, 200);
+    assert.equal(r.steam.apps[id].price.final, "$9.99");
+    at.version = r.version;
+  }
+  const { steam } = await b.call("/api/board");
+  assert.deepEqual(Object.keys(steam.apps), ["111", "222"]);
+});
+
+test("Steam being down doesn't fail a save, or pass old prices off as new", async () => {
+  const board = seed();
+  board.lanes[0].items[0].steam = ["111"];
+  const b = await start({ board });
+  await b.worker.scheduled({ cron: "0 11 * * *", scheduledTime: new Date() });
+  const before = await until(async () => { const { steam } = await b.call("/api/board"); return steam.updated && steam; });
+  assert.equal(before.apps["111"].proton.tier, "gold");
+  await b.call("/test/steam-down");
+  assert.equal((await b.save(add(await b.load(), { ...game("new"), steam: ["222"] }))).status, 200);
+  await b.worker.scheduled({ cron: "0 11 * * *", scheduledTime: new Date() });
+  await wait(2500);
+  const { steam } = await b.call("/api/board");
+  assert.equal(steam.updated, before.updated);
+  assert.equal(steam.apps["111"].price.final, "$9.99");
+  assert.equal(steam.apps["111"].proton.tier, "gold");
+});
+
+test("the weekly backup is the board as it is, not KV's older copy", async () => {
+  const b = await start({ staleMs: 60000 });
+  await b.save({ ...(await b.load()), lanes: [lane("inbox", "Inbox", [game("only")])] });
+  await b.worker.scheduled({ cron: "0 17 * * 4", scheduledTime: new Date("2026-12-24T17:00:00Z") });
+  assert.deepEqual(titles(await b.inKv("backup:2026-12-24")), ["only"]);
+});

@@ -22,9 +22,8 @@ what to get. Everything runs as one small Cloudflare Worker on the free plan.
   anonymous tag, a keyed hash of their IP. Raw IPs are never stored.
 - **Safe to edit.** Deleted cards go to a Trashed column you can restore from.
   Every save is kept for 30 days and a weekly snapshot is kept forever. If
-  someone else saved while you were editing, your save is refused and you get
-  their version to redo your change on. Two saves within the same moment, or
-  before Cloudflare KV shows the first one everywhere, can still lose one.
+  someone else saved while you were editing, even in the same moment, your save
+  is refused and you get their version to redo your change on.
 - Dark and light themes, and three densities.
 - **Optional:** an API an AI agent can use to suggest games and fix titles (see
   [API](#api)).
@@ -74,11 +73,22 @@ does it.
 npx wrangler kv key put img:og.png --path og.png --binding GAMES_KV --remote --metadata '{"type":"image/png"}'
 ```
 
+**Putting an old version back.** The versions are in KV: `history:*` (30 days)
+and `backup:*` (weekly). Save one to a file, set its `version` higher than the
+board's current one, and store it as `board`. The board picks it up within a
+minute or so:
+
+```sh
+npx wrangler kv key get backup:2026-01-01 --binding GAMES_KV --remote > board.json   # then raise "version" in it
+npx wrangler kv key put board --path board.json --binding GAMES_KV --remote
+```
+
 ### Run it locally
 
 ```sh
 npm run seed:local                               # the demo board, in a local database
 npx wrangler dev --var EDIT_PASSWORD:test        # http://localhost:8787, password "test"
+npm test                                         # saves, votes and backups, on made-up boards
 ```
 
 ## Inside Yap

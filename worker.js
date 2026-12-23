@@ -1,11 +1,11 @@
-// Questboard: a shared co-op game backlog for a group of friends. The board
-// lives in KV ("board") and is edited on the site itself; saves need the
-// EDIT_PASSWORD secret, or only a name when the OPEN_EDITING var is "true".
-// Steam prices and cover art are cached in KV ("steam")
-// by a daily cron. Every save keeps the previous version for 30 days
+// Questboard: a shared co-op game backlog for a group of friends. The board is
+// edited on the site itself; saves need the EDIT_PASSWORD secret, or only a
+// name when the OPEN_EDITING var is "true". It lives in a Durable Object with
+// the votes and the Activity log (see Votes below), and KV ("board") gets a
+// copy a moment after each save. Steam prices and cover art are cached in KV
+// ("steam") by a daily cron. Every save keeps the previous version for 30 days
 // ("history:*"), and a weekly cron writes a permanent snapshot ("backup:*")
-// that nothing ever deletes. Votes on which games to buy and the Activity log
-// live in a Durable Object (see Votes below), not in KV.
+// that nothing ever deletes.
 import { DurableObject } from "cloudflare:workers";
 import PAGE from "./index.html";
 import FAVICON from "./favicon.svg";
@@ -13,6 +13,7 @@ import FAVICON from "./favicon.svg";
 const MAX_BODY = 512 * 1024;
 const ACTIVITY_MAX = 400;
 const HISTORY_TTL = 60 * 60 * 24 * 30;
+const KV_COPY_MS = 1500;
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -46,7 +47,10 @@ export default {
     }
     if (pathname === "/api/suggestions" && method === "POST") return addSuggestions(request, env);
     if (pathname === "/api/tidy" && method === "POST") return tidyBoard(request, env);
-    if (pathname === "/api/votes" && method === "GET") return json(await readLive(env));
+    if (pathname === "/api/votes" && method === "GET") {
+      const { votes, round, activity } = await readLive(env);
+      return json({ votes, round, activity });
+    }
     if (pathname === "/api/vote" && method === "POST") return castVote(request, env);
     if (pathname === "/api/vote/reset" && method === "POST") return resetVotes(request, env);
     if (pathname === "/api/steam-search" && method === "GET") return steamSearch(url.searchParams.get("q") || "");
@@ -58,10 +62,10 @@ export default {
   async scheduled(event, env, ctx) {
     if (event.cron === "0 17 * * 4") {
       // Weekly permanent snapshot (Thursday 12:00 Central).
-      const board = await env.GAMES_KV.get("board");
-      if (board) {
+      const board = await currentBoard(env);
+      if (board.lanes.length) {
         const stamp = new Date(event.scheduledTime).toISOString().slice(0, 10);
-        await env.GAMES_KV.put(`backup:${stamp}`, board);
+        await env.GAMES_KV.put(`backup:${stamp}`, JSON.stringify(board));
       }
     } else {
       ctx.waitUntil(refreshSteam(env, null));
@@ -96,15 +100,26 @@ async function authorized(request, env) {
   return diff === 0;
 }
 
+// The board as it is now. The Durable Object has it; KV's copy counts only when
+// its version is higher: the first time after a board moves here from KV, after
+// an older worker.js ran for a while, or when someone put a backup back by hand.
+// If the object can't be reached, KV's copy is what there is to show.
+async function currentBoard(env, reading = readLive(env)) {
+  const [{ board }, copy] = await Promise.all([reading, env.GAMES_KV.get("board", "json")]);
+  if (!copy || (board && board.version >= (copy.version || 0))) return board || { version: 0, lanes: [] };
+  return votesDO(env).adopt(copy).catch(() => copy);
+}
+
 async function getBoard(env) {
+  const reading = readLive(env);
   const [board, steam, thumbs, live] = await Promise.all([
-    env.GAMES_KV.get("board", "json"),
+    currentBoard(env, reading),
     env.GAMES_KV.get("steam", "json"),
     env.GAMES_KV.get("thumbs", "json"),
-    readLive(env),
+    reading,
   ]);
   return json({
-    board: board || { version: 0, lanes: [] },
+    board,
     steam: steam || { apps: {} },
     activity: live.activity,
     thumbs: thumbs || {},
@@ -127,36 +142,33 @@ async function saveBoard(request, env) {
   const lanes = cleanLanes(body.lanes);
   if (!lanes) return json({ error: "Invalid board" }, 400);
 
-  const current = (await env.GAMES_KV.get("board", "json")) || { version: 0, lanes: [] };
-  if (body.version !== current.version) {
-    return json({ error: "Someone else saved first", board: current }, 409);
-  }
-
-  const dismissed = cleanDismissed(body.dismissed ?? current.dismissed);
-  const next = { version: current.version + 1, savedAt: new Date().toISOString(), lanes, dismissed };
-  await env.GAMES_KV.put(`history:${current.savedAt || "seed"}:v${current.version}`, JSON.stringify(current), {
-    expirationTtl: HISTORY_TTL,
-  });
-  await env.GAMES_KV.put("board", JSON.stringify(next));
-
-  const changes = describeChanges(current.lanes || [], lanes);
-  let activity = null;
-  if (changes.length) {
-    const who = {
-      name: editorName(request) || "Someone",
-      tag: await ipTag(request, env),
-    };
-    const at = next.savedAt;
-    const entries = (changes.length > 12
-      ? [...changes.slice(0, 10), `made ${changes.length - 10} more changes`]
-      : changes
-    ).map((text) => ({ at, ...who, text }));
-    activity = await logActivity(env, entries);
-  }
+  const who = { name: editorName(request) || "Someone", tag: await ipTag(request, env) };
+  const edit = { version: body.version, lanes, dismissed: body.dismissed && cleanDismissed(body.dismissed) };
+  await currentBoard(env); // so the object has the newest board to compare with
+  const { conflict, board, activity } = await votesDO(env).save(edit, who);
+  if (conflict) return json({ error: "Someone else saved first", board: conflict }, 409);
 
   // Fetch prices/covers for any newly linked games so the editor sees them now.
-  const steam = await refreshSteam(env, lanes);
-  return json({ version: next.version, savedAt: next.savedAt, steam, activity });
+  // The save has happened by now, so trouble with Steam can't make it a failed one.
+  const steam = await refreshSteam(env, lanes).catch(() => null);
+  return json({ version: board.version, savedAt: board.savedAt, steam, activity });
+}
+
+// A change made by a script, not by a person looking at the board: edit(board)
+// changes the lanes and returns the Activity lines, or null if there's nothing
+// to save. When someone saves in between, it runs again on their version.
+async function editBoard(env, name, edit) {
+  for (let tries = 0; tries < 5; tries++) {
+    const board = await currentBoard(env);
+    const lanes = cleanLanes(board.lanes || []);
+    const texts = edit({ lanes, dismissed: cleanDismissed(board.dismissed) });
+    if (!texts) return true;
+    const { conflict } = await votesDO(env).save({ version: board.version || 0, lanes, texts }, { name, tag: "auto" });
+    if (conflict) continue;
+    await refreshSteam(env, lanes).catch(() => null);
+    return true;
+  }
+  return false;
 }
 
 // The page percent-encodes the name, since a header can't carry emoji or
@@ -266,20 +278,8 @@ async function addSuggestions(request, env) {
   } catch {
     return json({ error: "Bad JSON" }, 400);
   }
-  const wanted = (Array.isArray(body.items) ? body.items : []).slice(0, 15);
-
-  const current = (await env.GAMES_KV.get("board", "json")) || { version: 0, lanes: [] };
-  const lanes = cleanLanes(current.lanes || []);
-  const dismissed = cleanDismissed(current.dismissed);
-  const knownIds = new Set([...lanes.flatMap((l) => l.items.flatMap((i) => i.steam)), ...dismissed.flatMap((d) => d.steam)]);
-  const knownTitles = new Set([...lanes.flatMap((l) => l.items.map((i) => norm(i.title))), ...dismissed.map((d) => norm(d.title))]);
-
-  const inbox = lanes.find((l) => !l.trash && norm(l.name) === "inbox") || lanes.find((l) => !l.trash);
-  if (!inbox) return json({ error: "No inbox" }, 409);
-
-  const at = new Date().toISOString();
-  const added = [], skipped = [];
-  for (const w of wanted) {
+  const wanted = [];
+  for (const w of (Array.isArray(body.items) ? body.items : []).slice(0, 15)) {
     const title = str(w && w.title, 200);
     if (!title) continue;
     let id = /^\d{1,9}$/.test(String(w.steam || "")) ? String(w.steam) : "";
@@ -290,22 +290,30 @@ async function addSuggestions(request, env) {
       const hit = (r.items || []).find((i) => norm(i.name) === norm(title)) || (r.items || [])[0];
       if (hit) id = String(hit.id);
     }
-    if ((id && knownIds.has(id)) || knownTitles.has(norm(title))) { skipped.push(title); continue; }
-    const item = { id: crypto.randomUUID().slice(0, 12), title, steam: id ? [id] : [], tags: [], suggested: true, suggestedAt: at };
-    const why = str(w.why, 400);
-    if (why) item.why = why;
-    inbox.items.unshift(item);
-    if (id) knownIds.add(id);
-    knownTitles.add(norm(title));
-    added.push(item);
+    wanted.push({ title, id, why: str(w.why, 400) });
   }
-  if (!added.length) return json({ added: [], skipped });
 
-  const next = { version: (current.version || 0) + 1, savedAt: at, lanes, dismissed };
-  await env.GAMES_KV.put(`history:${current.savedAt || "seed"}:v${current.version}`, JSON.stringify(current), { expirationTtl: HISTORY_TTL });
-  await env.GAMES_KV.put("board", JSON.stringify(next));
-  await refreshSteam(env, lanes);
-  await logActivity(env, added.map((i) => ({ at, name: "Weekly picks", tag: "auto", text: `suggested “${i.title}”` })));
+  let added, skipped, inbox;
+  const saved = await editBoard(env, "Weekly picks", ({ lanes, dismissed }) => {
+    added = []; skipped = [];
+    const knownIds = new Set([...lanes.flatMap((l) => l.items.flatMap((i) => i.steam)), ...dismissed.flatMap((d) => d.steam)]);
+    const knownTitles = new Set([...lanes.flatMap((l) => l.items.map((i) => norm(i.title))), ...dismissed.map((d) => norm(d.title))]);
+    inbox = lanes.find((l) => !l.trash && norm(l.name) === "inbox") || lanes.find((l) => !l.trash);
+    if (!inbox) return null;
+    const at = new Date().toISOString();
+    for (const { title, id, why } of wanted) {
+      if ((id && knownIds.has(id)) || knownTitles.has(norm(title))) { skipped.push(title); continue; }
+      const item = { id: crypto.randomUUID().slice(0, 12), title, steam: id ? [id] : [], tags: [], suggested: true, suggestedAt: at };
+      if (why) item.why = why;
+      inbox.items.unshift(item);
+      if (id) knownIds.add(id);
+      knownTitles.add(norm(title));
+      added.push(item);
+    }
+    return added.length ? added.map((i) => `suggested “${i.title}”`) : null;
+  });
+  if (!inbox) return json({ error: "No inbox" }, 409);
+  if (!saved) return json({ error: "The board kept changing. Try again." }, 409);
   return json({ added: added.map((i) => ({ title: i.title, steam: i.steam })), skipped });
 }
 
@@ -323,48 +331,41 @@ async function tidyBoard(request, env) {
   }
   const updates = (Array.isArray(body.updates) ? body.updates : []).slice(0, 80);
 
-  const current = (await env.GAMES_KV.get("board", "json")) || { version: 0, lanes: [] };
-  const lanes = cleanLanes(current.lanes || []);
-  const byId = new Map(lanes.flatMap((l) => l.items.map((i) => [i.id, i])));
-  const texts = [], applied = [], missing = [];
-  for (const u of updates) {
-    const it = byId.get(str(u && u.id, 40));
-    if (!it) { missing.push(u && u.id); continue; }
-    const was = it.title;
-    const title = str(u.title, 200);
-    if (title && title !== it.title) { texts.push(`renamed “${was}” to “${title}”`); it.title = title; }
-    if (Array.isArray(u.steam)) {
-      const ids = u.steam.map(String).filter((s) => /^\d{1,9}$/.test(s)).slice(0, 5);
-      if (ids.length && ids.join() !== it.steam.join()) { it.steam = ids; texts.push(`linked “${it.title}” on Steam`); }
+  let texts, applied, missing;
+  const saved = await editBoard(env, "AI tidy", ({ lanes }) => {
+    texts = []; applied = []; missing = [];
+    const byId = new Map(lanes.flatMap((l) => l.items.map((i) => [i.id, i])));
+    for (const u of updates) {
+      const it = byId.get(str(u && u.id, 40));
+      if (!it) { missing.push(u && u.id); continue; }
+      const was = it.title;
+      const title = str(u.title, 200);
+      if (title && title !== it.title) { texts.push(`renamed “${was}” to “${title}”`); it.title = title; }
+      if (Array.isArray(u.steam)) {
+        const ids = u.steam.map(String).filter((s) => /^\d{1,9}$/.test(s)).slice(0, 5);
+        if (ids.length && ids.join() !== it.steam.join()) { it.steam = ids; texts.push(`linked “${it.title}” on Steam`); }
+      }
+      const url = safeUrl(u.url);
+      if (url) it.url = url;
+      const cover = safeCover(u.cover);
+      if (cover) it.cover = cover;
+      if (it.pending) {
+        delete it.pending;
+        if (!it.steam.length && !title) texts.push(`couldn't find “${it.title}”`);
+      }
+      applied.push(it.id);
     }
-    const url = safeUrl(u.url);
-    if (url) it.url = url;
-    const cover = safeCover(u.cover);
-    if (cover) it.cover = cover;
-    if (it.pending) {
-      delete it.pending;
-      if (!it.steam.length && !title) texts.push(`couldn't find “${it.title}”`);
-    }
-    applied.push(it.id);
-  }
-  if (!applied.length) return json({ applied, missing });
-
-  const at = new Date().toISOString();
-  const next = { version: (current.version || 0) + 1, savedAt: at, lanes, dismissed: cleanDismissed(current.dismissed) };
-  await env.GAMES_KV.put(`history:${current.savedAt || "seed"}:v${current.version}`, JSON.stringify(current), { expirationTtl: HISTORY_TTL });
-  await env.GAMES_KV.put("board", JSON.stringify(next));
-  await refreshSteam(env, lanes);
-  if (texts.length) {
-    await logActivity(env, texts.map((text) => ({ at, name: "AI tidy", tag: "auto", text })));
-  }
-  return json({ applied, missing, changes: texts });
+    return applied.length ? texts : null;
+  });
+  if (!saved) return json({ error: "The board kept changing. Try again." }, 409);
+  return json(applied.length ? { applied, missing, changes: texts } : { applied, missing });
 }
 
 // ---- votes: one vote per person per game; "new vote" clears them all --------
 
-// Votes and the Activity log. A Durable Object handles one request at a time,
-// so two people voting (or saving) at the same moment can't overwrite each
-// other's entries the way a KV read-modify-write would.
+// The board, the votes and the Activity log. A Durable Object handles one
+// request at a time, so two people saving (or voting) at the same moment can't
+// overwrite each other the way a KV read-modify-write would.
 export class Votes extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -376,13 +377,62 @@ export class Votes extends DurableObject {
     });
   }
   async state() {
-    const m = await this.ctx.storage.get(["votes", "round", "activity"]);
-    return { votes: m.get("votes") || {}, round: m.get("round") || null, activity: (m.get("activity") || []).slice(0, 150) };
+    const m = await this.ctx.storage.get(["votes", "round", "activity", "board"]);
+    return { votes: m.get("votes") || {}, round: m.get("round") || null, activity: (m.get("activity") || []).slice(0, 150), board: m.get("board") };
   }
-  async log(entries) {
-    const activity = [...entries, ...((await this.ctx.storage.get("activity")) || [])].slice(0, ACTIVITY_MAX);
-    await this.ctx.storage.put("activity", activity);
-    return activity.slice(0, 150);
+  // Compares the version and writes in one step: nothing else runs between the
+  // storage reads and the writes, so of two saves made from the same version the
+  // second is turned down. texts replaces the Activity lines worked out here.
+  async save({ version, lanes, dismissed, texts }, who) {
+    const m = await this.ctx.storage.get(["board", "activity"]);
+    const alarm = await this.ctx.storage.getAlarm();
+    const current = m.get("board") || { version: 0, lanes: [] };
+    if (version !== (current.version || 0)) {
+      if (!m.has("board")) throw new Error("this board hasn't come over from KV yet");
+      return { conflict: current };
+    }
+    const at = new Date().toISOString();
+    const board = { version: version + 1, savedAt: at, lanes, dismissed: dismissed || cleanDismissed(current.dismissed) };
+    if (!texts) {
+      texts = describeChanges(current.lanes || [], lanes);
+      if (texts.length > 12) texts = [...texts.slice(0, 10), `made ${texts.length - 10} more changes`];
+    }
+    const activity = [...texts.map((text) => ({ at, ...who, text })), ...(m.get("activity") || [])].slice(0, ACTIVITY_MAX);
+    this.ctx.storage.put({ board, activity, [historyKey(current)]: current });
+    this.copySoon(alarm);
+    return { board, activity: activity.slice(0, 150) };
+  }
+  // Takes KV's copy when that's the newer one (see currentBoard).
+  async adopt(copy) {
+    const board = await this.ctx.storage.get("board");
+    const alarm = await this.ctx.storage.getAlarm();
+    if (board && board.version >= (copy.version || 0)) return board;
+    this.ctx.storage.put(board ? { board: copy, [historyKey(board)]: board } : { board: copy });
+    if (board) this.copySoon(alarm);
+    return copy;
+  }
+  copySoon(alarm) {
+    const at = Date.now() + KV_COPY_MS;
+    if (alarm === null || alarm > at) this.ctx.storage.setAlarm(at);
+  }
+  // A moment after a save, KV gets the board and the versions that were replaced.
+  // Only from here, because KV takes one write a second per key: a burst of saves
+  // is one write. What KV turns down waits here and is tried again in a minute.
+  async alarm() {
+    let again = 0;
+    try {
+      await this.env.GAMES_KV.put("board", JSON.stringify(await this.ctx.storage.get("board")));
+      const replaced = await this.ctx.storage.list({ prefix: "history:", limit: 20 });
+      for (const [key, old] of replaced) {
+        await this.env.GAMES_KV.put(key, JSON.stringify(old), { expirationTtl: HISTORY_TTL });
+        await this.ctx.storage.delete(key);
+      }
+      if (replaced.size === 20) again = KV_COPY_MS;
+    } catch (e) {
+      console.log("couldn't copy the board to KV", e);
+      again = 60000;
+    }
+    if (again) await this.ctx.storage.setAlarm(Date.now() + again);
   }
   async cast(id, title, key, name, tag, on) {
     const m = await this.ctx.storage.get(["votes", "activity"]);
@@ -436,28 +486,19 @@ function logVote(activity, { at, key, name, tag, id, title, on }) {
     : activity.filter((_, j) => j !== i);
 }
 
+const historyKey = (board) => `history:${board.savedAt || "seed"}:v${board.version}`;
 const votesDO = (env) => env.VOTES.get(env.VOTES.idFromName("board"));
 const voterKey = (name) => name.toLowerCase().replace(/\s+/g, " ");
 // Public shape: { itemId: ["Name", ...] } in voting order.
 const publicVotes = (all) => Object.fromEntries(Object.entries(all).map(([id, l]) => [id, l.map((v) => v.n)]));
 
-// { votes, round, activity }: round is when the current vote started and who started it.
+// { votes, round, activity, board }: round is when the current vote started and who started it.
 async function readLive(env) {
   try {
-    const { votes, round, activity } = await votesDO(env).state();
-    return { votes: publicVotes(votes), round, activity };
+    const { votes, round, activity, board } = await votesDO(env).state();
+    return { votes: publicVotes(votes), round, activity, board };
   } catch {
     return { votes: {}, round: null, activity: [] }; // never let votes take the board down
-  }
-}
-
-// Returns the newest 150 entries, or null if the log couldn't be written
-// (a save that already happened must not report failure over its log line).
-async function logActivity(env, entries) {
-  try {
-    return await votesDO(env).log(entries);
-  } catch {
-    return null;
   }
 }
 
@@ -478,7 +519,7 @@ async function castVote(request, env) {
   const { body, name, error } = await voteBody(request, env);
   if (error) return error;
   const id = str(body.id, 40);
-  const board = (await env.GAMES_KV.get("board", "json")) || { lanes: [] };
+  const board = await currentBoard(env);
   const item = id && board.lanes.filter((l) => !l.trash).flatMap((l) => l.items).find((i) => i.id === id);
   if (!item) return json({ error: "That game isn't on the board anymore" }, 404);
   const { votes, activity } = await votesDO(env).cast(id, item.title, voterKey(name), name, await ipTag(request, env), !!body.on);
@@ -565,12 +606,13 @@ const ASSET_BASE = "https://shared.steamstatic.com/store_item_assets/";
 async function refreshSteam(env, lanes) {
   const full = lanes === null;
   const cache = (await env.GAMES_KV.get("steam", "json")) || { apps: {} };
-  if (full) lanes = ((await env.GAMES_KV.get("board", "json")) || { lanes: [] }).lanes;
+  if (full) lanes = (await currentBoard(env)).lanes;
   const all = [...new Set(lanes.flatMap((l) => l.items.flatMap((i) => i.steam)))];
   const todo = full ? all : all.filter((a) => !cache.apps[a]);
   if (!todo.length) return cache;
 
   const apps = full ? {} : { ...cache.apps };
+  let priced = false;
   for (let i = 0; i < todo.length; i += 50) {
     const chunk = todo.slice(i, i + 50);
     for (const a of chunk) apps[a] = { ...(cache.apps[a] || {}) };
@@ -581,6 +623,7 @@ async function refreshSteam(env, lanes) {
         { headers: { "User-Agent": "Mozilla/5.0" } }
       );
       const data = await r.json();
+      if (data) priced = true;
       for (const [a, v] of Object.entries(data || {})) {
         const po = v && v.data && !Array.isArray(v.data) ? v.data.price_overview : null;
         apps[a].price = po
@@ -635,6 +678,7 @@ async function refreshSteam(env, lanes) {
   await Promise.all(proton.map(async (a) => {
     try {
       const r = await fetch(`https://www.protondb.com/api/v1/reports/summaries/${a}.json`, { headers: { "User-Agent": "Mozilla/5.0" } });
+      if (!r.ok && r.status !== 404) return; // 404 is a game nobody reported on; trouble there keeps what we had
       const d = r.ok ? await r.json() : null;
       apps[a].proton = { tier: d ? d.tier : null, checked: new Date().toISOString() };
     } catch (e) {
@@ -642,8 +686,12 @@ async function refreshSteam(env, lanes) {
     }
   }));
 
-  const next = { updated: full ? new Date().toISOString() : cache.updated || new Date().toISOString(), apps };
-  await env.GAMES_KV.put("steam", JSON.stringify(next));
+  // The page shows "updated" as the time of the prices, so a run that got none leaves it.
+  const next = { updated: full && priced ? new Date().toISOString() : cache.updated || new Date().toISOString(), apps };
+  const store = () => env.GAMES_KV.put("steam", JSON.stringify(next));
+  // KV takes one write a second per key: of two games added in a row, the second needs another try.
+  await store().catch(() => new Promise((r) => setTimeout(r, 1100)).then(store))
+    .catch((e) => console.log("couldn't store the Steam cache", e));
   return next;
 }
 

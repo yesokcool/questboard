@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "wrangler dev",
     "seed:local": "wrangler kv key put board --path seed-board.example.json --binding GAMES_KV --local",
-    "deploy": "wrangler deploy"
+    "test": "node --test test/*.test.mjs",
+    "deploy": "wrangler deploy --durable-objects-code-update-mode immediate"
   },
   "devDependencies": {
     "wrangler": "^4.149.0"

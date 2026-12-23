@@ -27,7 +27,7 @@ type = "Text"
 globs = ["**/*.html", "**/*.svg"]
 fallthrough = true
 
-# Votes live in one Durable Object so simultaneous votes can't overwrite each other.
+# The board and the votes live in one Durable Object so simultaneous saves and votes can't overwrite each other.
 [[durable_objects.bindings]]
 name = "VOTES"
 class_name = "Votes"
