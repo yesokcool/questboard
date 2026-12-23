@@ -10,7 +10,7 @@ import worker, { Votes as Real } from "../worker.js";
 
 const lastPut = new Map(); // key -> when
 const seen = new Map(); // "city key" -> { at, value }
-const broken = new Set(); // what's down: "kv" (every write fails), "steam"
+const broken = new Set(); // what's down: "kv" (every write fails), "storage" (the object's writes), "steam"
 
 const travel = () => new Promise((r) => setTimeout(r, 5 + Math.random() * 20));
 
@@ -40,7 +40,7 @@ const like = (env, city) => ({
 export default {
   fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
-    const [, what, state] = /^\/test\/(kv|steam)-(down|up)$/.exec(pathname) || [];
+    const [, what, state] = /^\/test\/(kv|storage|steam)-(down|up)$/.exec(pathname) || [];
     if (what) {
       broken[state === "down" ? "add" : "delete"](what);
       return new Response("{}");
@@ -53,6 +53,12 @@ export default {
 export class Votes extends Real {
   constructor(ctx, env) {
     super(ctx, like(env, "object"));
+    // What a value over 8 MB or a used-up daily limit does: the write fails, on its own.
+    const put = ctx.storage.put.bind(ctx.storage);
+    ctx.storage.put = async (...a) => {
+      if (broken.has("storage")) throw new Error("the storage refused");
+      return put(...a);
+    };
   }
 }
 

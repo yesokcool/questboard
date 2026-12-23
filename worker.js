@@ -401,8 +401,9 @@ export class Votes extends DurableObject {
       if (texts.length > 12) texts = [...texts.slice(0, 10), `made ${texts.length - 10} more changes`];
     }
     const activity = [...texts.map((text) => ({ at, ...who, text })), ...(m.get("activity") || [])].slice(0, ACTIVITY_MAX);
-    this.ctx.storage.put({ board, activity, [historyKey(current)]: current });
+    const stored = this.ctx.storage.put({ board, activity, [historyKey(current)]: current });
     this.copySoon(alarm);
+    await stored; // the storage can refuse (over a limit), and then this isn't a save
     return { board, activity: activity.slice(0, 150) };
   }
   // Takes KV's copy when that's the newer one (see currentBoard).
@@ -410,8 +411,9 @@ export class Votes extends DurableObject {
     const board = await this.ctx.storage.get("board");
     const alarm = await this.ctx.storage.getAlarm();
     if (board && board.version >= (copy.version || 0)) return board;
-    this.ctx.storage.put(board ? { board: copy, [historyKey(board)]: board } : { board: copy });
+    const stored = this.ctx.storage.put(board ? { board: copy, [historyKey(board)]: board } : { board: copy });
     if (board) this.copySoon(alarm);
+    await stored;
     return copy;
   }
   copySoon(alarm) {

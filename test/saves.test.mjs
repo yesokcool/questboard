@@ -150,6 +150,15 @@ test("with KV turning writes down, saves are stored and the copy follows later",
   await until(async () => (await b.kv.list({ prefix: "history:" })).keys.length === 2);
 });
 
+test("a save the object couldn't store doesn't say it was saved", async () => {
+  const b = await start();
+  const at = await b.load();
+  await b.call("/test/storage-down");
+  assert.equal((await b.save(add(at, game("new")))).status, 500);
+  await b.call("/test/storage-up");
+  assert.equal((await b.save(add(at, game("new")))).status, 200);
+});
+
 test("the monthly picks and the tidy don't undo a save made at the same moment", async () => {
   const b = await start({ vars: { ANY_RATE: "yes" } });
   for (let i = 0; i < 10; i++) {
