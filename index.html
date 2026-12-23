@@ -1564,7 +1564,7 @@ $("a-q").addEventListener("input", () => {
   }, 250);
 });
 $("a-q").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { e.preventDefault(); $("a-results").querySelector(".result:not(:disabled)")?.click(); }
+  if (e.key === "Enter") { e.preventDefault(); $("a-results").querySelector(".result")?.click(); } // a disabled one (it's on the board) does nothing
 });
 $("add-form").addEventListener("submit", (e) => e.preventDefault());
 $("a-cancel").onclick = () => $("add-dlg").close();
