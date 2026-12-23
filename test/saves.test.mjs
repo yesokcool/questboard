@@ -174,6 +174,19 @@ test("a city where KV still shows the board from before a backup was put back ca
   for (const city of ["dallas", "chicago"]) assert.ok(!titles(await b.load({ city })).includes("mess"), city);
 });
 
+test("an old version sent as a save is the board at once, in every city, and stays it", async () => {
+  const b = await start({ staleMs: 60000 });
+  await b.save(add(await b.load({ city: "chicago" }), game("mess")), { city: "chicago" });
+  const mess = await until(async () => { const c = await b.inKv(); return c.version === 58 && c; });
+  assert.equal((await b.save({ ...seed(), version: mess.version }, { city: "dallas" })).status, 200);
+  assert.equal((await b.save(add(mess, game("more mess")), { city: "chicago" })).status, 409);
+  const back = await b.load({ city: "chicago" });
+  assert.deepEqual(titles(back), ["Game 1", "Game 2", "Game 3"]);
+  await b.save(add(back, game("after")), { city: "chicago" });
+  assert.deepEqual(titles(await until(() => b.inKv().then((c) => c.version === 60 && c))), ["Game 1", "Game 2", "after", "Game 3"]);
+  await until(async () => (await kept(b)).some((t) => t.includes("mess")));
+});
+
 test("something in KV that isn't a board doesn't take the board down", async () => {
   const b = await start();
   await b.save(add(await b.load(), game("fine")));

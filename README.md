@@ -74,14 +74,19 @@ npx wrangler kv key put img:og.png --path og.png --binding GAMES_KV --remote --m
 ```
 
 **Putting an old version back.** The versions are in KV: `history:*` (30 days)
-and `backup:*` (weekly). Save one to a file, set its `version` higher than the
-board's current one, and store it as `board`. The board picks it up within a
-minute or so:
+and `backup:*` (weekly). Get one, give it the board's current version, and send
+it as a save. It's there right away, and the board it replaces is kept like any
+other. If it answers "Someone else saved first", start again from the second line:
 
 ```sh
-npx wrangler kv key get backup:2026-01-01 --binding GAMES_KV --remote > board.json   # then raise "version" in it
-npx wrangler kv key put board --path board.json --binding GAMES_KV --remote
+npx wrangler kv key get backup:2026-01-01 --binding GAMES_KV --remote > old.json
+curl -s https://games.example.com/api/board > now.json
+node -p 'const j = (f) => JSON.parse(fs.readFileSync(f)); JSON.stringify({ ...j("old.json"), version: j("now.json").board.version })' > back.json
+curl -X PUT https://games.example.com/api/board -H "X-Editor: Backup" -H "X-Password: <EDIT_PASSWORD>" --data-binary @back.json
 ```
+
+Storing it in KV as `board` with a higher `version` works too, but a save made
+within a minute of that can still put the replaced board back.
 
 ### Run it locally
 
