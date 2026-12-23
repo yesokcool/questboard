@@ -48,8 +48,8 @@ export default {
     if (pathname === "/api/suggestions" && method === "POST") return addSuggestions(request, env);
     if (pathname === "/api/tidy" && method === "POST") return tidyBoard(request, env);
     if (pathname === "/api/votes" && method === "GET") {
-      const { votes, round, activity } = await readLive(env);
-      return json({ votes, round, activity });
+      const { votes, round, activity, board } = await readLive(env);
+      return json({ votes, round, activity, version: board?.version });
     }
     if (pathname === "/api/vote" && method === "POST") return castVote(request, env);
     if (pathname === "/api/vote/reset" && method === "POST") return resetVotes(request, env);
@@ -143,7 +143,7 @@ async function saveBoard(request, env) {
   if (!lanes) return json({ error: "Invalid board" }, 400);
 
   const who = { name: editorName(request) || "Someone", tag: await ipTag(request, env) };
-  const edit = { version: body.version, lanes, dismissed: body.dismissed && cleanDismissed(body.dismissed) };
+  const edit = { version: body.version, lanes, dismissed: body.dismissed && cleanDismissed(body.dismissed), saveId: str(body.saveId, 40) };
   await currentBoard(env); // so the object has the newest board to compare with
   const { conflict, board, activity } = await votesDO(env).save(edit, who);
   if (conflict) return json({ error: "Someone else saved first", board: conflict }, 409);
@@ -383,7 +383,9 @@ export class Votes extends DurableObject {
   // Compares the version and writes in one step: nothing else runs between the
   // storage reads and the writes, so of two saves made from the same version the
   // second is turned down. texts replaces the Activity lines worked out here.
-  async save({ version, lanes, dismissed, texts }, who) {
+  // saveId stays on the board, so a page that never got its answer can tell the
+  // save was its own.
+  async save({ version, lanes, dismissed, texts, saveId }, who) {
     const m = await this.ctx.storage.get(["board", "activity"]);
     const alarm = await this.ctx.storage.getAlarm();
     const current = m.get("board") || { version: 0, lanes: [] };
@@ -393,6 +395,7 @@ export class Votes extends DurableObject {
     }
     const at = new Date().toISOString();
     const board = { version: version + 1, savedAt: at, lanes, dismissed: dismissed || cleanDismissed(current.dismissed) };
+    if (saveId) board.saveId = saveId;
     if (!texts) {
       texts = describeChanges(current.lanes || [], lanes);
       if (texts.length > 12) texts = [...texts.slice(0, 10), `made ${texts.length - 10} more changes`];

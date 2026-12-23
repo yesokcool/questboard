@@ -620,7 +620,7 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
     <label class="field"><span>Column</span><select id="f-lane"></select></label>
     <label class="field"><span>Tags</span><input type="text" id="f-tags" placeholder="2p, 4p" autocomplete="off"><small>Comma-separated</small></label>
     <label class="field"><span>Other link</span><input type="url" id="f-url" placeholder="https://… (for games not on Steam)"></label>
-    <label class="field"><span>Cover image URL</span><input type="url" id="f-cover" placeholder="Leave blank to use Steam art"></label>
+    <label class="field"><span>Cover image URL</span><input type="text" inputmode="url" id="f-cover" pattern="\s*(https://\S+|/img/[\w.\-]+)\s*" title="https://…" placeholder="Leave blank to use Steam art"></label>
     <div class="actions">
       <button type="button" class="btn danger" id="f-delete">Delete</button>
       <span class="spacer"></span>
@@ -1064,6 +1064,7 @@ setInterval(() => document.querySelectorAll(".feed-meta[data-at]").forEach((el) 
 
 // ---- saving --------------------------------------------------------------
 let saving = false, prompting = false, again = false, lastGood = null;
+const unanswered = new Set(); // ids of saves we never heard back about: they may be stored
 
 function setState(text, err) {
   const el = $("save-state");
@@ -1084,16 +1085,28 @@ async function save() {
   saving = true;
   setState("Saving…");
   let needPw = false;
+  const saveId = uid();
+  const body = JSON.stringify({ version: board.version, lanes: board.lanes, dismissed: board.dismissed || [], saveId });
+  unanswered.add(saveId);
   try {
     const r = await fetch("/api/board", {
       method: "PUT",
       // The name is percent-encoded: a header can't carry emoji or non-Latin letters as they are.
       headers: { "Content-Type": "application/json", "X-Password": recall(PW_KEY), "X-Editor": encodeURIComponent(getName()) },
-      body: JSON.stringify({ version: board.version, lanes: board.lanes, dismissed: board.dismissed || [] }),
+      body,
+      signal: AbortSignal.timeout(30000),
     });
     const data = await r.json().catch(() => ({}));
     if (r.status === 401) { needPw = true; return; }
     if (r.status === 409) {
+      const ours = unanswered.has(data.board.saveId);
+      unanswered.clear();
+      if (ours) { // nobody else: it's our own save, whose answer got lost. Go on from it.
+        lastGood = JSON.stringify(data.board);
+        board.version = data.board.version;
+        again = true;
+        return;
+      }
       board = data.board;
       lastGood = null; again = false;
       render();
@@ -1101,11 +1114,13 @@ async function save() {
       return;
     }
     if (!r.ok) throw new Error(data.error || r.status);
+    unanswered.clear();
     board.version = data.version;
     board.savedAt = data.savedAt;
     steam = data.steam || steam;
     if (data.activity) activity = data.activity;
-    lastGood = null;
+    // What was changed in the meantime isn't saved yet.
+    lastGood = again ? JSON.stringify({ ...JSON.parse(body), version: data.version, savedAt: data.savedAt }) : null;
     render();
     setState("Saved ✓");
     setTimeout(() => { if ($("save-state").textContent === "Saved ✓") setState(""); }, 2000);
@@ -1192,23 +1207,36 @@ async function postVote(path, payload, retried) {
 }
 
 const voteBusy = new Set();
+// Your clicks since no vote was last on its way. Answers can arrive in another
+// order than they were sent, so an older one doesn't know your newest votes.
+const clicked = new Map(); // item id -> voted or not
+function withClicks(all) {
+  const me = getName();
+  for (const [id, on] of clicked) {
+    const others = (all[id] || []).filter((n) => voteKey(n) !== voteKey(me));
+    all = { ...all, [id]: on ? [...others, me] : others };
+  }
+  return all;
+}
 async function toggleVote(it) {
   if (voteBusy.has(it.id)) return;
   if (!(await voterReady())) return;
-  const me = getName(), on = !iVoted(it), before = votes;
-  const others = votersOf(it).filter((n) => voteKey(n) !== voteKey(me));
-  votes = { ...votes, [it.id]: on ? [...others, me] : others };
+  const before = votersOf(it);
+  clicked.set(it.id, !iVoted(it));
+  votes = withClicks(votes);
   voteBusy.add(it.id);
   render();
   try {
-    const data = await postVote("/api/vote", { id: it.id, on });
-    votes = data.votes || {};
+    const data = await postVote("/api/vote", { id: it.id, on: clicked.get(it.id) });
+    votes = withClicks(data.votes || {});
     if (data.activity) activity = data.activity;
   } catch (e) {
-    votes = before;
+    clicked.delete(it.id);
+    votes = { ...votes, [it.id]: before };
     setState(`Vote not saved: ${e.message}`, true);
   } finally {
     voteBusy.delete(it.id);
+    if (!voteBusy.size) clicked.clear();
     render();
   }
 }
@@ -1230,13 +1258,19 @@ async function newVote() {
   }
 }
 
-// Pick up other people's votes when you come back to the tab.
+// Pick up other people's votes and changes when you come back to the tab. The
+// board itself waits while you're in the middle of something on it.
+const settled = () => !saving && !lastGood && !dragId && !voteBusy.size && !document.querySelector("dialog[open]");
 let votesCheckedAt = Date.now();
 async function refreshVotes() {
   if (document.hidden || voteBusy.size || Date.now() - votesCheckedAt < 15000) return;
   votesCheckedAt = Date.now();
   try {
     const data = await (await fetch("/api/votes")).json();
+    if (data.version > board.version && settled()) {
+      const newer = await (await fetch("/api/board")).json();
+      if (settled() && newer.board.version > board.version) { show(newer); return; }
+    }
     const v = data.votes || {};
     const log = data.activity || activity;
     if (!voteBusy.size && !dragId && JSON.stringify([v, data.round, log]) !== JSON.stringify([votes, voteRound, activity])) {
@@ -1282,7 +1316,9 @@ document.addEventListener("drop", (e) => {
   e.preventDefault();
   const beforeId = mark.nextElementSibling?.dataset?.id || null;
   const id = dragId;
+  dragId = null; // a save answered meanwhile redraws the board, and a card that's gone gets no dragend
   mark.remove();
+  if (!findItem(id)) return;
   commit(() => {
     const src = findItem(id);
     const dest = board.lanes.find((l) => l.id === body.dataset.lane);
@@ -1329,10 +1365,10 @@ function renderLinked() {
 let searchTimer = null, searchSeq = 0;
 $("f-search").addEventListener("input", () => {
   clearTimeout(searchTimer);
-  const q = $("f-search").value.trim();
-  if (!q) { $("f-results").replaceChildren(); return; }
+  const q = $("f-search").value.trim(), seq = ++searchSeq;
+  $("f-results").replaceChildren(); // Enter must not pick from the search before this one
+  if (!q) return;
   searchTimer = setTimeout(async () => {
-    const seq = ++searchSeq;
     const r = await fetch(`/api/steam-search?q=${encodeURIComponent(q)}`).then((r) => r.json()).catch(() => ({ items: [] }));
     if (seq !== searchSeq) return;
     $("f-results").replaceChildren(...(r.items.length ? r.items.map((g) =>
@@ -1505,11 +1541,10 @@ function quickAdd(fields) {
 let addTimer = null, addSeq = 0;
 $("a-q").addEventListener("input", () => {
   clearTimeout(addTimer);
-  const q = $("a-q").value.trim();
+  const q = $("a-q").value.trim(), seq = ++addSeq;
   if (!q) { $("a-results").replaceChildren(); return; }
   $("a-results").replaceChildren(h("small", { class: "searching" }, "Searching Steam…"));
   addTimer = setTimeout(async () => {
-    const seq = ++addSeq;
     const r = await fetch(`/api/steam-search?q=${encodeURIComponent(q)}`).then((r) => r.json()).catch(() => ({ items: [] }));
     if (seq !== addSeq) return;
     const rows = r.items.map((g) => {
@@ -1539,7 +1574,7 @@ $("theme-btn").addEventListener("click", () => setPref("gk-theme", "theme", docu
 syncToolbar();
 
 // ---- load ----------------------------------------------------------------
-fetch("/api/board").then((r) => r.json()).then((data) => {
+function show(data) {
   board = data.board;
   steam = data.steam;
   activity = data.activity || [];
@@ -1547,7 +1582,8 @@ fetch("/api/board").then((r) => r.json()).then((data) => {
   votes = data.votes || {};
   voteRound = data.voteRound || null;
   render();
-}).catch(() => { $("board").replaceChildren(h("p", { class: "loading" }, "Couldn't load the board. Refresh to try again.")); });
+}
+fetch("/api/board").then((r) => r.json()).then(show).catch(() => { $("board").replaceChildren(h("p", { class: "loading" }, "Couldn't load the board. Refresh to try again.")); });
 </script>
 </body>
 </html>

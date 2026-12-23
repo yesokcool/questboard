@@ -201,6 +201,19 @@ test("Steam being down doesn't fail a save, or pass old prices off as new", asyn
   assert.equal(steam.apps["111"].proton.tier, "gold");
 });
 
+test("a page whose answer got lost can tell the save was its own", async () => {
+  const b = await start();
+  const at = await b.load();
+  const body = { version: at.version, lanes: add(at, game("mine")).lanes, saveId: "abc" };
+  assert.equal((await b.call("/api/board", { method: "PUT", body })).status, 200);
+  const again = await b.call("/api/board", { method: "PUT", body });
+  assert.equal(again.status, 409);
+  assert.equal(again.board.saveId, "abc");
+  assert.equal((await b.call("/api/votes")).version, again.board.version);
+  await b.save(add(again.board, game("someone else's")));
+  assert.equal((await b.call("/api/board", { method: "PUT", body })).board.saveId, undefined);
+});
+
 test("the weekly backup is the board as it is, not KV's older copy", async () => {
   const b = await start({ staleMs: 60000 });
   await b.save({ ...(await b.load()), lanes: [lane("inbox", "Inbox", [game("only")])] });
