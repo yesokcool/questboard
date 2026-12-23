@@ -137,6 +137,43 @@ test("a backup put back by hand with a higher version is the board, and what it 
   await until(async () => (await b.kv.list({ prefix: "history:" })).keys.some((k) => k.name.endsWith(":v58")));
 });
 
+const kept = async (b) => Promise.all((await b.kv.list({ prefix: "history:" })).keys.map(async (k) => titles(await b.inKv(k.name)).join()));
+
+test("going back before the last save reached KV, and forward again, loses nothing", async () => {
+  const b = await start();
+  const at = await b.load();
+  await b.call("/test/kv-down");
+  const last = await b.save(add(at, game("not copied")));
+  assert.equal(last.version, 58);
+  // the worker.js before this never saw that one, and also calls its save 58
+  await b.kv.put("board", JSON.stringify({ ...add(at, game("meanwhile")), version: 58, savedAt: new Date(Date.now() + 50).toISOString() }));
+  await b.call("/test/kv-up");
+  const now = await b.load();
+  assert.ok(titles(now).includes("meanwhile"), "the newest save is the board");
+  assert.equal((await b.save({ ...add(at, game("x")), version: 58 })).status, 409, "a page open on the other 58 can't save over it");
+  assert.equal((await b.save(add(now, game("after")))).status, 200);
+  await until(async () => titles(await b.inKv()).includes("after"));
+  await until(async () => { const k = await kept(b); return k.some((t) => t.includes("not copied")) && k.some((t) => t.includes("meanwhile")); });
+});
+
+test("a backup put back a moment after a save isn't written over by that save's copy", async () => {
+  const b = await start();
+  await b.save(add(await b.load(), game("mess")));
+  await b.kv.put("board", JSON.stringify(seed(100)));
+  await until(async () => (await kept(b)).some((t) => t.includes("mess")));
+  assert.deepEqual(titles(await b.inKv()), ["Game 1", "Game 2", "Game 3"]);
+  assert.deepEqual(titles(await b.load()), ["Game 1", "Game 2", "Game 3"]);
+});
+
+test("a city where KV still shows the board from before a backup was put back can't bring it back", async () => {
+  const b = await start({ staleMs: 60000 });
+  await b.save(add(await b.load(), game("mess")));
+  await until(async () => (await b.inKv()).version === 58);
+  await b.load({ city: "chicago" });
+  await b.kv.put("board", JSON.stringify(seed(100)));
+  for (const city of ["dallas", "chicago"]) assert.ok(!titles(await b.load({ city })).includes("mess"), city);
+});
+
 test("with KV turning writes down, saves are stored and the copy follows later", async () => {
   const b = await start();
   await b.call("/test/kv-down");

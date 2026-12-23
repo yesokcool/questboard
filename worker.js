@@ -101,14 +101,19 @@ async function authorized(request, env) {
 }
 
 // The board as it is now. The Durable Object has it; KV's copy counts only when
-// its version is higher: the first time after a board moves here from KV, after
-// an older worker.js ran for a while, or when someone put a backup back by hand.
-// If the object can't be reached, KV's copy is what there is to show.
+// something else wrote it since: the first time after a board moves here from KV,
+// after an older worker.js ran for a while, or when someone put a backup back by
+// hand. If the object can't be reached, KV's copy is what there is to show.
 async function currentBoard(env, reading = readLive(env)) {
   const [{ board }, copy] = await Promise.all([reading, env.GAMES_KV.get("board", "json")]);
-  if (!copy || (board && board.version >= (copy.version || 0))) return board || { version: 0, lanes: [] };
+  if (!newer(copy, board)) return board || { version: 0, lanes: [] };
   return votesDO(env).adopt(copy).catch(() => copy);
 }
+
+// A backup put back has the higher version. An older worker.js can count from a
+// lower one, when the last saves here never reached KV; its saves are the later ones.
+const newer = (copy, board) =>
+  !!copy && (!board || (copy.version || 0) > board.version || (copy.savedAt || "") > (board.savedAt || ""));
 
 async function getBoard(env) {
   const reading = readLive(env);
@@ -406,11 +411,17 @@ export class Votes extends DurableObject {
     await stored; // the storage can refuse (over a limit), and then this isn't a save
     return { board, activity: activity.slice(0, 150) };
   }
-  // Takes KV's copy when that's the newer one (see currentBoard).
+  // Takes KV's copy when that's the newer one (see currentBoard). It gets a version
+  // above the one it replaces, so a page open on that one can't save over it, and a
+  // later time, so a city where KV still shows the replaced one can't bring it back.
   async adopt(copy) {
     const board = await this.ctx.storage.get("board");
     const alarm = await this.ctx.storage.getAlarm();
-    if (board && board.version >= (copy.version || 0)) return board;
+    if (!newer(copy, board)) return board;
+    if (board) {
+      const later = (copy.savedAt || "") > (board.savedAt || "");
+      copy = { ...copy, version: Math.max(copy.version || 0, board.version + 1), savedAt: later ? copy.savedAt : new Date().toISOString() };
+    }
     const stored = this.ctx.storage.put(board ? { board: copy, [historyKey(board)]: board } : { board: copy });
     if (board) this.copySoon(alarm);
     await stored;
@@ -423,10 +434,17 @@ export class Votes extends DurableObject {
   // A moment after a save, KV gets the board and the versions that were replaced.
   // Only from here, because KV takes one write a second per key: a burst of saves
   // is one write. What KV turns down waits here and is tried again in a minute.
+  // KV should still hold the copy from last time. Anything else was put there by
+  // something else and is never just written over: it's taken over, or kept.
   async alarm() {
     let again = 0;
     try {
-      await this.env.GAMES_KV.put("board", JSON.stringify(await this.ctx.storage.get("board")));
+      const copy = await this.env.GAMES_KV.get("board", "json");
+      const board = await this.adopt(copy);
+      if (copy && historyKey(copy) !== historyKey(board) && !(await this.ctx.storage.get(historyKey(copy)))) {
+        await this.env.GAMES_KV.put(historyKey(copy), JSON.stringify(copy), { expirationTtl: HISTORY_TTL });
+      }
+      await this.env.GAMES_KV.put("board", JSON.stringify(board));
       const replaced = await this.ctx.storage.list({ prefix: "history:", limit: 20 });
       for (const [key, old] of replaced) {
         await this.env.GAMES_KV.put(key, JSON.stringify(old), { expirationTtl: HISTORY_TTL });
