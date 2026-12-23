@@ -61,7 +61,7 @@ export default {
 
   async scheduled(event, env, ctx) {
     if (event.cron === "0 17 * * 4") {
-      // Weekly permanent snapshot (Thursday 12:00 Central).
+      // Weekly permanent snapshot (Wednesday 17:00 UTC: Cloudflare counts Sunday as 1).
       const board = await currentBoard(env);
       if (board.lanes.length) {
         const stamp = new Date(event.scheduledTime).toISOString().slice(0, 10);

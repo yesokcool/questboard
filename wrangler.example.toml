@@ -14,7 +14,7 @@ BOARD_TITLE = "Questboard"
 # BOARD_DESCRIPTION = "Our co-op backlog: what we're playing, what's on sale, and what didn't survive contact."
 
 [triggers]
-# Daily Steam price/cover refresh; weekly permanent backup (Thursday 17:00 UTC).
+# Daily Steam price/cover refresh; weekly permanent backup (Wednesday 17:00 UTC: Cloudflare counts Sunday as 1).
 # worker.js checks for this exact weekly expression, so change both together.
 crons = ["0 11 * * *", "0 17 * * 4"]
 
