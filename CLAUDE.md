@@ -11,7 +11,7 @@ about their own board. `private/` is gitignored and never published.
 - `index.html`: the whole client (vanilla JS + CSS, inline, no build step). The Worker imports it as text and fills in `{{TITLE}}`, `{{DESCRIPTION}}` and `{{ORIGIN}}` per request (`page()` in `worker.js`).
 - `wrangler.example.toml`: the template; each board's `wrangler.toml` is gitignored.
 - `seed-board.example.json`: the demo board.
-- `test/`: `npm test`. `cloudflare.js` runs the Worker with KV's real limits (one write a second per key, other cities seeing old values), which a local copy doesn't have, and a made-up Steam.
+- `test/`: `npm test`. `cloudflare.js` runs the Worker with KV's real limits (one write a second per key, other cities seeing old values), which a local copy doesn't have, and a made-up Steam. `page.mjs` runs `index.html`'s own script against it without a browser.
 
 ## Data
 - **The board lives in the Durable Object** (`board`: lanes, cards, `version`, `dismissed`), which compares a save's version and writes it in one step. Read it with `currentBoard()` and change it with `Votes.save()` only, never from KV.

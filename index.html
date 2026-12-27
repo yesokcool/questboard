@@ -1264,11 +1264,15 @@ async function toggleVote(it) {
   }
 }
 
+let startingVote = false; // so a double click asks once
 async function newVote() {
-  const n = votedItems().reduce((a, [, c]) => a + c, 0);
-  if (!confirm(`Start a new vote? This clears all ${n} vote${n === 1 ? "" : "s"} for everyone.`)) return;
-  if (!(await voterReady())) return;
+  if (startingVote) return;
+  startingVote = true;
   try {
+    await getVotes(); // the question is about the votes there are now, not the ones last seen here
+    const n = votedItems().reduce((a, [, c]) => a + c, 0);
+    if (!n || !confirm(`Start a new vote? This clears all ${n} vote${n === 1 ? "" : "s"} for everyone.`)) return;
+    if (!(await voterReady())) return;
     const data = await postVote("/api/vote/reset", {});
     votes = data.votes || {};
     voteRound = data.round || voteRound;
@@ -1278,6 +1282,8 @@ async function newVote() {
     setTimeout(() => { if ($("save-state").textContent === "New vote started ✓") setState(""); }, 2500);
   } catch (e) {
     setState(`Couldn't start a new vote: ${e.message}`, true);
+  } finally {
+    startingVote = false;
   }
 }
 
@@ -1287,19 +1293,23 @@ const settled = () => !saving && !lastGood && !dragId && !voteBusy.size && !docu
 let votesCheckedAt = Date.now();
 async function refreshVotes() {
   if (document.hidden || voteBusy.size || Date.now() - votesCheckedAt < 15000) return;
+  await getVotes().catch(() => {});
+}
+async function getVotes() {
   votesCheckedAt = Date.now();
-  try {
-    const data = await (await fetch("/api/votes")).json();
-    if (data.version > board.version && settled()) {
-      const newer = await (await fetch("/api/board")).json();
-      if (settled() && newer.board.version > board.version) { show(newer); return; }
-    }
-    const v = data.votes || {};
-    const log = data.activity || activity;
-    if (!voteBusy.size && !dragId && JSON.stringify([v, data.round, log]) !== JSON.stringify([votes, voteRound, activity])) {
-      votes = v; voteRound = data.round || null; activity = log; render();
-    }
-  } catch {}
+  const soon = { signal: AbortSignal.timeout(10000) };
+  const data = await (await fetch("/api/votes", soon)).json().catch(() => ({}));
+  // No version: the server couldn't read them, which isn't the same as no votes.
+  if (data.version === undefined) throw new Error("the votes didn't load");
+  if (data.version > board.version && settled()) {
+    const newer = await (await fetch("/api/board", soon)).json();
+    if (settled() && newer.board.version > board.version) { show(newer); return; }
+  }
+  const v = withClicks(data.votes || {});
+  const log = data.activity || activity;
+  if (!dragId && JSON.stringify([v, data.round, log]) !== JSON.stringify([votes, voteRound, activity])) {
+    votes = v; voteRound = data.round || null; activity = log; render();
+  }
 }
 window.addEventListener("focus", refreshVotes);
 document.addEventListener("visibilitychange", refreshVotes);
