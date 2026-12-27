@@ -64,7 +64,9 @@ export class Votes extends Real {
   }
 }
 
-// Every app costs $9.99 and has a cover.
+// Every app costs $9.99 and has a cover, except one that Steam no longer lists: about
+// that it answers the way the real one does.
+const UNLISTED = 404;
 globalThis.fetch = async (input, { signal } = {}) => {
   if (broken.has("steam")) return new Response("Too many requests", { status: 429 });
   const url = new URL(input);
@@ -76,12 +78,13 @@ globalThis.fetch = async (input, { signal } = {}) => {
   }
   if (url.pathname === "/api/appdetails") {
     const price_overview = { discount_percent: 0, final_formatted: "$9.99", initial_formatted: "$9.99" };
-    return Response.json(Object.fromEntries(url.searchParams.get("appids").split(",").map((id) => [id, { success: true, data: { price_overview } }])));
+    return Response.json(Object.fromEntries(url.searchParams.get("appids").split(",").map(Number)
+      .map((id) => [id, id === UNLISTED ? { success: false } : { success: true, data: { price_overview } }])));
   }
   if (url.pathname.startsWith("/IStoreBrowseService/")) {
     const { ids } = JSON.parse(url.searchParams.get("input_json"));
-    return Response.json({ response: { store_items: ids.map(({ appid }) => ({
-      appid, name: `Steam game ${appid}`,
+    return Response.json({ response: { store_items: ids.map(({ appid }) => appid === UNLISTED ? { id: appid, success: 15, visible: false, name: "", appid: 0 } : ({
+      id: appid, success: 1, appid, name: `Steam game ${appid}`,
       assets: { asset_url_format: `steam/apps/${appid}/\${FILENAME}`, library_capsule: "cover.jpg", small_capsule: "small.jpg" },
       platforms: { steam_deck_compat_category: 3 },
     })) } });

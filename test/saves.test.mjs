@@ -317,6 +317,20 @@ test("a game Steam didn't answer about is looked up again at the next save", asy
   assert.deepEqual([app.price.final, app.name, app.proton.tier], ["$9.99", "Steam game 111", "gold"]);
 });
 
+for (const [what, id] of [["a game Steam no longer lists", "404"], ["an app id with a leading zero", "0111"]]) {
+  test(`${what} doesn't keep a later game's price and cover away`, async () => {
+    const b = await start();
+    const app = (a) => until(async () => (await b.call("/api/board")).steam?.apps[a]);
+    assert.equal((await b.save(add(await b.load(), { ...game("odd"), steam: [id] }))).status, 200);
+    const odd = await app(id);
+    if (id === "404") assert.deepEqual([odd.price, odd.earlyAccess], [null, false]); // so it isn't asked about at every save
+    await wait(1100);
+    assert.equal((await b.save(add(await b.load(), { ...game("new"), steam: ["222"] }))).status, 200);
+    const { price, name, cover, deck } = await app("222");
+    assert.deepEqual([price?.final, name, !!cover, deck], ["$9.99", "Steam game 222", true, 3]);
+  });
+}
+
 test("ProtonDB never answering doesn't keep a new game's price away", async () => {
   const b = await start();
   await b.call("/test/protondb-down");

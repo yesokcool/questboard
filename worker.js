@@ -681,8 +681,10 @@ async function refreshSteam(env, lanes) {
       const data = await r.json();
       if (data) priced = true;
       for (const [a, v] of Object.entries(data || {})) {
+        const app = found[a]; // none for an id typed with a leading zero: Steam answers without it
+        if (!app) continue;
         const po = v && v.data && !Array.isArray(v.data) ? v.data.price_overview : null;
-        found[a].price = po
+        app.price = po
           ? {
               discount: po.discount_percent,
               final: po.final_formatted,
@@ -705,16 +707,18 @@ async function refreshSteam(env, lanes) {
       );
       const items = ((await r.json()).response || {}).store_items || [];
       for (const it of items) {
+        const app = found[it.appid || it.id]; // `appid` is 0 for a game Steam no longer lists
+        if (!app) continue;
         const as = it.assets || {};
         const name = as.library_capsule || as.header;
         if (as.asset_url_format && name) {
-          found[String(it.appid)].cover = ASSET_BASE + as.asset_url_format.replace("${FILENAME}", name);
+          app.cover = ASSET_BASE + as.asset_url_format.replace("${FILENAME}", name);
         }
-        if (it.name) found[String(it.appid)].name = it.name;
-        found[String(it.appid)].earlyAccess = !!(it.is_early_access || it.release?.is_early_access);
+        if (it.name) app.name = it.name;
+        app.earlyAccess = !!(it.is_early_access || it.release?.is_early_access);
         const pf = it.platforms;
         if (pf) {
-          Object.assign(found[String(it.appid)], {
+          Object.assign(app, {
             deck: pf.steam_deck_compat_category || 0, // 0 unknown, 1 unsupported, 2 playable, 3 verified
             steamos: pf.steam_os_compat_category || 0,
             linuxNative: !!pf.steamos_linux,
