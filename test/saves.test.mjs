@@ -273,6 +273,16 @@ test("the picks skip a game that's on the board or was turned down, in any scrip
   assert.deepEqual(await pick(...fresh.map((t) => [t])), [fresh, []]);
 });
 
+test("a pick without an app id gets the Steam page of that game or none, never another game's", async () => {
+  const b = await start();
+  const r = await b.call("/api/suggestions", { method: "POST", token: "test", body: { items: [
+    { title: "Found by name" }, { title: "Not on Steam 1", steam: "" }, { title: "Not on Steam 2", steam: "" },
+  ] } });
+  assert.deepEqual([r.added, r.skipped], [[
+    { title: "Found by name", steam: ["777"] }, { title: "Not on Steam 1", steam: [] }, { title: "Not on Steam 2", steam: [] },
+  ], []]);
+});
+
 test("the page and the server compare titles the same way", () => {
   const [page, server] = ["index.html", "worker.js"].map((f) =>
     /const norm = [\s\S]*?\n}\n/.exec(readFileSync(new URL(`../${f}`, import.meta.url), "utf8"))[0]);

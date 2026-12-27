@@ -316,10 +316,11 @@ async function addSuggestions(request, env, ctx) {
     if (!title) continue;
     let id = /^\d{1,9}$/.test(String(w.steam || "")) ? String(w.steam) : "";
     if (!id) {
-      // resolve on Steam if the agent didn't give an app id
+      // Look it up on Steam if the agent didn't give an app id. About a game it doesn't
+      // have, Steam's search answers with others, so only the same title counts.
       const r = await fetch(`https://store.steampowered.com/api/storesearch/?term=${encodeURIComponent(title)}&cc=us&l=en`)
         .then((r) => r.json()).catch(() => ({}));
-      const hit = (r.items || []).find((i) => sameTitle(i.name, title)) || (r.items || [])[0];
+      const hit = (r.items || []).find((i) => sameTitle(i.name, title));
       if (hit) id = String(hit.id);
     }
     wanted.push({ title, id, why: str(w.why, 400) });

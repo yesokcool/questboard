@@ -65,8 +65,10 @@ export class Votes extends Real {
 }
 
 // Every app costs $9.99 and has a cover, except one that Steam no longer lists: about
-// that it answers the way the real one does.
+// that it answers the way the real one does. So does the search about a game Steam
+// never had: with another game.
 const UNLISTED = 404;
+const ELSEWHERE = /^Not on Steam/;
 globalThis.fetch = async (input, { signal } = {}) => {
   if (broken.has("steam")) return new Response("Too many requests", { status: 429 });
   const url = new URL(input);
@@ -89,7 +91,10 @@ globalThis.fetch = async (input, { signal } = {}) => {
       platforms: { steam_deck_compat_category: 3 },
     })) } });
   }
-  if (url.pathname === "/api/storesearch/") return Response.json({ items: [{ id: 777, name: url.searchParams.get("term") }] });
+  if (url.pathname === "/api/storesearch/") {
+    const term = url.searchParams.get("term");
+    return Response.json({ items: [{ id: 777, name: ELSEWHERE.test(term) ? "Some Other Game" : term }] });
+  }
   if (url.hostname === "www.protondb.com") return Response.json({ tier: "gold" });
   throw new Error(`the tests don't know ${url}`);
 };
