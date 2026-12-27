@@ -1068,10 +1068,19 @@ setInterval(() => document.querySelectorAll(".feed-meta[data-at]").forEach((el) 
 let saving = false, prompting = false, again = false, lastGood = null;
 const unanswered = new Set(); // ids of saves we never heard back about: they may be stored
 
+const NOT_SAVED = "Not saved — click to retry";
+// A change only this page has, with no save of it on its way.
+const unsaved = () => !!lastGood && !saving && !prompting;
+
+let stateTimer = null;
 function setState(text, err) {
+  if (!text && unsaved()) { text = NOT_SAVED; err = true; }
   const el = $("save-state");
   el.textContent = text;
   el.classList.toggle("err", !!err);
+  // Another message covers "Not saved" for a few seconds only.
+  clearTimeout(stateTimer);
+  if (unsaved() && text !== NOT_SAVED) stateTimer = setTimeout(setState, 5000, "");
 }
 
 function commit(mutate) {
@@ -1128,7 +1137,7 @@ async function save() {
     setState("Saved ✓");
     setTimeout(() => { if ($("save-state").textContent === "Saved ✓") setState(""); }, 2000);
   } catch (e) {
-    setState("Not saved — click to retry", true);
+    setState(NOT_SAVED, true);
   } finally {
     saving = false;
     if (needPw) passwordThenSave();
@@ -1163,6 +1172,19 @@ async function passwordThenSave() {
   else { again = false; revert(); }
 }
 $("save-state").addEventListener("click", () => { if ($("save-state").classList.contains("err") && lastGood) save(); });
+
+// A change that didn't reach the server is sent again when the connection is back
+// or you are. Until it's stored, the browser asks before the page closes and loses
+// it, except while the page asks who you are: closing that is an answer.
+const retry = () => { if (unsaved()) save(); };
+window.addEventListener("online", retry);
+window.addEventListener("focus", retry);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) retry(); });
+window.addEventListener("beforeunload", (e) => {
+  if (!lastGood || prompting) return;
+  e.preventDefault();
+  e.returnValue = true; // (older browsers)
+});
 
 function revert() {
   if (lastGood) board = JSON.parse(lastGood);
