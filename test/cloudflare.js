@@ -10,7 +10,9 @@ import worker, { Votes as Real } from "../worker.js";
 
 const lastPut = new Map(); // key -> when
 const seen = new Map(); // "city key" -> { at, value }
-const broken = new Set(); // what's down: "kv" (every write fails), "storage" (the object's writes), "steam"
+// What's down: "kv" (every write fails), "storage" (the object's writes), "steam" (it and
+// ProtonDB refuse), "answers" (they take a request and never answer), "protondb" (only it does that).
+const broken = new Set();
 
 const travel = () => new Promise((r) => setTimeout(r, 5 + Math.random() * 20));
 
@@ -40,7 +42,7 @@ const like = (env, city) => ({
 export default {
   fetch(request, env, ctx) {
     const { pathname } = new URL(request.url);
-    const [, what, state] = /^\/test\/(kv|storage|steam)-(down|up)$/.exec(pathname) || [];
+    const [, what, state] = /^\/test\/(kv|storage|steam|answers|protondb)-(down|up)$/.exec(pathname) || [];
     if (what) {
       broken[state === "down" ? "add" : "delete"](what);
       return new Response("{}");
@@ -63,9 +65,15 @@ export class Votes extends Real {
 }
 
 // Every app costs $9.99 and has a cover.
-globalThis.fetch = async (input) => {
+globalThis.fetch = async (input, { signal } = {}) => {
   if (broken.has("steam")) return new Response("Too many requests", { status: 429 });
   const url = new URL(input);
+  if (broken.has("answers") || (broken.has("protondb") && url.hostname === "www.protondb.com")) {
+    await new Promise((_, giveUp) => {
+      setTimeout(giveUp, 60000);
+      signal?.addEventListener("abort", () => giveUp(signal.reason));
+    });
+  }
   if (url.pathname === "/api/appdetails") {
     const price_overview = { discount_percent: 0, final_formatted: "$9.99", initial_formatted: "$9.99" };
     return Response.json(Object.fromEntries(url.searchParams.get("appids").split(",").map((id) => [id, { success: true, data: { price_overview } }])));

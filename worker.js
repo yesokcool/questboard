@@ -41,12 +41,12 @@ export default {
     }
     if (pathname === "/favicon.ico") return image("icon-64.png", env);
     if (pathname === "/api/board" && method === "GET") return getBoard(env);
-    if (pathname === "/api/board" && method === "PUT") return saveBoard(request, env);
+    if (pathname === "/api/board" && method === "PUT") return saveBoard(request, env, ctx);
     if (pathname === "/api/login" && method === "POST") {
       return (await authorized(request, env)) ? json({ ok: true }) : json({ error: "Wrong password" }, 401);
     }
-    if (pathname === "/api/suggestions" && method === "POST") return addSuggestions(request, env);
-    if (pathname === "/api/tidy" && method === "POST") return tidyBoard(request, env);
+    if (pathname === "/api/suggestions" && method === "POST") return addSuggestions(request, env, ctx);
+    if (pathname === "/api/tidy" && method === "POST") return tidyBoard(request, env, ctx);
     if (pathname === "/api/votes" && method === "GET") {
       const { votes, round, activity, board } = await readLive(env);
       return json({ votes, round, activity, version: board?.version });
@@ -146,7 +146,7 @@ async function getBoard(env) {
   });
 }
 
-async function saveBoard(request, env) {
+async function saveBoard(request, env, ctx) {
   if (!(await authorized(request, env))) return json({ error: "Wrong password" }, 401);
   const text = await request.text();
   if (text.length > MAX_BODY) return json({ error: "Board too large" }, 413);
@@ -166,16 +166,19 @@ async function saveBoard(request, env) {
   const { conflict, board, activity } = await votesDO(env).save(edit, who);
   if (conflict) return json({ error: "Someone else saved first", board: conflict }, 409);
 
-  // Fetch prices/covers for any newly linked games so the editor sees them now.
-  // The save has happened by now, so trouble with Steam can't make it a failed one.
-  const steam = await refreshSteam(env, lanes).catch(() => null);
+  // The save has happened by now, and its answer doesn't wait for Steam: a newly
+  // linked game is looked up afterwards, and the page comes back for its price.
+  ctx.waitUntil(lookUpNew(env, lanes));
+  const steam = await env.GAMES_KV.get("steam", "json").catch(() => null);
   return json({ version: board.version, savedAt: board.savedAt, steam, activity });
 }
+
+const lookUpNew = (env, lanes) => refreshSteam(env, lanes).catch((e) => console.log("couldn't look up the new games", e));
 
 // A change made by a script, not by a person looking at the board: edit(board)
 // changes the lanes and returns the Activity lines, or null if there's nothing
 // to save. When someone saves in between, it runs again on their version.
-async function editBoard(env, name, edit) {
+async function editBoard(env, ctx, name, edit) {
   for (let tries = 0; tries < 5; tries++) {
     const board = await currentBoard(env);
     const lanes = cleanLanes(board.lanes || []);
@@ -183,7 +186,7 @@ async function editBoard(env, name, edit) {
     if (!texts) return true;
     const { conflict } = await votesDO(env).save({ version: board.version || 0, lanes, texts }, { name, tag: "auto" });
     if (conflict) continue;
-    await refreshSteam(env, lanes).catch(() => null);
+    ctx.waitUntil(lookUpNew(env, lanes));
     return true;
   }
   return false;
@@ -298,7 +301,7 @@ function sameTitle(a, b) {
   return x === y || (!!latin && (!x || !y));
 }
 
-async function addSuggestions(request, env) {
+async function addSuggestions(request, env, ctx) {
   const auth = request.headers.get("Authorization") || "";
   if (!env.SUGGEST_TOKEN || auth !== `Bearer ${env.SUGGEST_TOKEN}`) return json({ error: "Unauthorized" }, 401);
   let body;
@@ -323,7 +326,7 @@ async function addSuggestions(request, env) {
   }
 
   let added, skipped, inbox;
-  const saved = await editBoard(env, "Weekly picks", ({ lanes, dismissed }) => {
+  const saved = await editBoard(env, ctx, "Weekly picks", ({ lanes, dismissed }) => {
     added = []; skipped = [];
     const knownIds = new Set([...lanes.flatMap((l) => l.items.flatMap((i) => i.steam)), ...dismissed.flatMap((d) => d.steam)]);
     const knownTitles = [...lanes.flatMap((l) => l.items), ...dismissed].map((i) => i.title);
@@ -349,7 +352,7 @@ async function addSuggestions(request, env) {
 // ---- weekly tidy (same agent): look up pending adds, fix titles -------------
 // Body: {updates: [{id, title?, steam?: [appid], url?, cover?}]}. Any update to an
 // item clears its "pending" flag, so the agent sends {id} alone to give up on one.
-async function tidyBoard(request, env) {
+async function tidyBoard(request, env, ctx) {
   const auth = request.headers.get("Authorization") || "";
   if (!env.SUGGEST_TOKEN || auth !== `Bearer ${env.SUGGEST_TOKEN}`) return json({ error: "Unauthorized" }, 401);
   let body;
@@ -361,7 +364,7 @@ async function tidyBoard(request, env) {
   const updates = (Array.isArray(body.updates) ? body.updates : []).slice(0, 80);
 
   let texts, applied, missing;
-  const saved = await editBoard(env, "AI tidy", ({ lanes }) => {
+  const saved = await editBoard(env, ctx, "AI tidy", ({ lanes }) => {
     texts = []; applied = []; missing = [];
     const byId = new Map(lanes.flatMap((l) => l.items.map((i) => [i.id, i])));
     for (const u of updates) {
@@ -649,23 +652,29 @@ function describeChanges(before, after) {
 // shared.cloudflare.steamstatic.com 301-redirects every image here; go direct.
 const ASSET_BASE = "https://shared.steamstatic.com/store_item_assets/";
 
-// lanes === null: refresh everything. Otherwise only fetch IDs not cached yet.
+// A lookup nobody answers is given up on. One new game takes three in a row, which
+// has to fit in the 30 seconds Cloudflare gives work that goes on after an answer.
+const LOOKUP_MS = 8000;
+const lookup = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(LOOKUP_MS) });
+const lookedUp = (app) => !!app && "price" in app && "earlyAccess" in app;
+
+// lanes === null: refresh everything. Otherwise only look up what's missing: new
+// games, and the ones Steam didn't answer about before.
 async function refreshSteam(env, lanes) {
   const full = lanes === null;
   const cache = (await env.GAMES_KV.get("steam", "json")) || { apps: {} };
   if (full) lanes = (await currentBoard(env)).lanes;
   const all = [...new Set(lanes.flatMap((l) => l.items.flatMap((i) => i.steam)))];
-  const todo = full ? all : all.filter((a) => !cache.apps[a]);
-  if (!todo.length) return cache;
+  const todo = full ? all : all.filter((a) => !lookedUp(cache.apps[a]));
+  if (!todo.length) return;
 
-  const apps = full ? {} : { ...cache.apps };
+  const found = Object.fromEntries(all.map((a) => [a, {}])); // only what this run learned
   let priced = false;
   for (let i = 0; i < todo.length; i += 50) {
     const chunk = todo.slice(i, i + 50);
-    for (const a of chunk) apps[a] = { ...(cache.apps[a] || {}) };
 
     try {
-      const r = await fetch(
+      const r = await lookup(
         `https://store.steampowered.com/api/appdetails?filters=price_overview&cc=us&appids=${chunk.join(",")}`,
         { headers: { "User-Agent": "Mozilla/5.0" } }
       );
@@ -673,7 +682,7 @@ async function refreshSteam(env, lanes) {
       if (data) priced = true;
       for (const [a, v] of Object.entries(data || {})) {
         const po = v && v.data && !Array.isArray(v.data) ? v.data.price_overview : null;
-        apps[a].price = po
+        found[a].price = po
           ? {
               discount: po.discount_percent,
               final: po.final_formatted,
@@ -691,7 +700,7 @@ async function refreshSteam(env, lanes) {
         context: { language: "english", country_code: "US" },
         data_request: { include_assets: true, include_platforms: true, include_release: true },
       });
-      const r = await fetch(
+      const r = await lookup(
         `https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json=${encodeURIComponent(q)}`
       );
       const items = ((await r.json()).response || {}).store_items || [];
@@ -699,13 +708,13 @@ async function refreshSteam(env, lanes) {
         const as = it.assets || {};
         const name = as.library_capsule || as.header;
         if (as.asset_url_format && name) {
-          apps[String(it.appid)].cover = ASSET_BASE + as.asset_url_format.replace("${FILENAME}", name);
+          found[String(it.appid)].cover = ASSET_BASE + as.asset_url_format.replace("${FILENAME}", name);
         }
-        if (it.name) apps[String(it.appid)].name = it.name;
-        apps[String(it.appid)].earlyAccess = !!(it.is_early_access || it.release?.is_early_access);
+        if (it.name) found[String(it.appid)].name = it.name;
+        found[String(it.appid)].earlyAccess = !!(it.is_early_access || it.release?.is_early_access);
         const pf = it.platforms;
         if (pf) {
-          Object.assign(apps[String(it.appid)], {
+          Object.assign(found[String(it.appid)], {
             deck: pf.steam_deck_compat_category || 0, // 0 unknown, 1 unsupported, 2 playable, 3 verified
             steamos: pf.steam_os_compat_category || 0,
             linuxNative: !!pf.steamos_linux,
@@ -718,28 +727,39 @@ async function refreshSteam(env, lanes) {
   }
   // ProtonDB tiers change slowly, and Workers cap outbound requests per run,
   // so refresh a rotating slice each time (oldest first), plus any new games.
-  const proton = Object.keys(apps)
-    .filter((a) => full || !apps[a].proton)
-    .sort((x, y) => ((apps[x].proton || {}).checked || "").localeCompare((apps[y].proton || {}).checked || ""))
+  const checked = (a) => cache.apps[a]?.proton?.checked || "";
+  const proton = all
+    .filter((a) => full || !cache.apps[a]?.proton)
+    .sort((x, y) => checked(x).localeCompare(checked(y)))
     .slice(0, full ? 30 : 15);
   await Promise.all(proton.map(async (a) => {
     try {
-      const r = await fetch(`https://www.protondb.com/api/v1/reports/summaries/${a}.json`, { headers: { "User-Agent": "Mozilla/5.0" } });
+      const r = await lookup(`https://www.protondb.com/api/v1/reports/summaries/${a}.json`, { headers: { "User-Agent": "Mozilla/5.0" } });
       if (!r.ok && r.status !== 404) return; // 404 is a game nobody reported on; trouble there keeps what we had
       const d = r.ok ? await r.json() : null;
-      apps[a].proton = { tier: d ? d.tier : null, checked: new Date().toISOString() };
+      found[a].proton = { tier: d ? d.tier : null, checked: new Date().toISOString() };
     } catch (e) {
       console.log("protondb lookup failed", a, e);
     }
   }));
 
-  // The page shows "updated" as the time of the prices, so a run that got none leaves it.
-  const next = { updated: full && priced ? new Date().toISOString() : cache.updated || new Date().toISOString(), apps };
-  const store = () => env.GAMES_KV.put("steam", JSON.stringify(next));
+  const learned = Object.entries(found).filter(([, app]) => Object.keys(app).length);
+  if (!learned.length) return;
+  // Another save's lookup can have finished since this one started, so what was
+  // learned goes on top of what's there now. A full run also drops games that left the board.
+  const store = async () => {
+    const now = (await env.GAMES_KV.get("steam", "json")) || { apps: {} };
+    const kept = Object.entries(now.apps).filter(([a]) => !full || found[a] || !cache.apps[a]);
+    const apps = Object.fromEntries(kept);
+    for (const [a, app] of learned) apps[a] = { ...apps[a], ...app };
+    if (!full && JSON.stringify(apps) === JSON.stringify(now.apps)) return; // a free KV plan has few writes a day
+    // The page shows "updated" as the time of the prices, so a run that got none leaves it.
+    const updated = full && priced ? new Date().toISOString() : now.updated || new Date().toISOString();
+    await env.GAMES_KV.put("steam", JSON.stringify({ updated, apps }));
+  };
   // KV takes one write a second per key: of two games added in a row, the second needs another try.
   await store().catch(() => new Promise((r) => setTimeout(r, 1100)).then(store))
     .catch((e) => console.log("couldn't store the Steam cache", e));
-  return next;
 }
 
 async function steamSearch(q) {

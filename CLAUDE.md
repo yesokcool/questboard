@@ -22,6 +22,7 @@ about their own board. `private/` is gitignored and never published.
   - `thumbs` + `thumb:<appid>` (optional small covers) and `img:*` (optional icons and link-preview image).
 - Durable Object `Votes` (one instance, `idFromName("board")`): `board`, `history:*` (versions waiting to be copied to KV), `votes`, `round`, `rounds` (last 20, for manual undo) and `activity` (last 400).
 - Saves send the board's current `version`. A stale one gets **409**: reload and retry, never force.
+- **A save's answer never waits for Steam or ProtonDB.** New games are looked up after it (`lookUpNew()`, in `ctx.waitUntil`), each request for eight seconds at most, and the page asks `GET /api/board` again for up to a minute (`awaitPrices()`). What Steam didn't answer is looked up again at the next save and by the daily cron.
 - `npm run deploy` updates the object's code immediately. By default it may keep running the old code for five minutes, and saves fail while the Worker and the object don't match.
 - `cleanLanes()` keeps only known fields with bounded sizes. A new card or column field must be added there, or saves drop it.
 

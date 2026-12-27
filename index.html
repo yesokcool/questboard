@@ -1119,7 +1119,8 @@ async function save() {
     unanswered.clear();
     board.version = data.version;
     board.savedAt = data.savedAt;
-    steam = data.steam || steam;
+    takeSteam(data.steam);
+    awaitPrices();
     if (data.activity) activity = data.activity;
     // What was changed in the meantime isn't saved yet.
     lastGood = again ? JSON.stringify({ ...JSON.parse(body), version: data.version, savedAt: data.savedAt }) : null;
@@ -1133,6 +1134,26 @@ async function save() {
     if (needPw) passwordThenSave();
     else if (again) { again = false; save(); }
   }
+}
+
+// The server answers a save before it looks a new game up on Steam, so the price
+// and cover are fetched a moment later. Steam can be slow or down: after a minute
+// this stops, and the server tries again at the next save or the daily refresh.
+const PRICE_WAITS = [1000, 2000, 5000, 12000, 40000];
+let priceTimer = null;
+const unpriced = () => board.lanes.some((l) => l.items.some((it) => it.steam.some((a) => !steam.apps[a] || !("price" in steam.apps[a]))));
+const takeSteam = (s) => { if (s?.apps) steam = { ...s, apps: { ...steam.apps, ...s.apps } }; }; // keeps the names picked from a search
+function awaitPrices(tries = 0) {
+  clearTimeout(priceTimer);
+  if (tries >= PRICE_WAITS.length || !unpriced()) return;
+  priceTimer = setTimeout(async () => {
+    const got = await fetch("/api/board").then((r) => r.json()).catch(() => ({}));
+    if (dragId) return awaitPrices(tries); // drawing the board again would end the drag
+    const before = JSON.stringify(steam);
+    takeSteam(got.steam);
+    if (JSON.stringify(steam) !== before) render();
+    awaitPrices(tries + 1);
+  }, PRICE_WAITS[tries]);
 }
 
 // Only a board that has a password gets here: the server turned the save down.

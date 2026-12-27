@@ -286,11 +286,63 @@ test("two Steam games added in a row both keep their price", async () => {
     at.lanes[0].items.push({ ...game(id), steam: [id] });
     const r = await b.save(at);
     assert.equal(r.status, 200);
-    assert.equal(r.steam.apps[id].price.final, "$9.99");
     at.version = r.version;
   }
-  const { steam } = await b.call("/api/board");
-  assert.deepEqual(Object.keys(steam.apps), ["111", "222"]);
+  const apps = await until(async () => { const { steam } = await b.call("/api/board"); return steam.apps["111"] && steam.apps["222"] && steam.apps; });
+  for (const id of ["111", "222"]) assert.equal(apps[id].price.final, "$9.99");
+});
+
+test("a save is answered at once when Steam and ProtonDB never answer, and so are the picks and the tidy", async () => {
+  const b = await start();
+  await b.call("/test/answers-down");
+  const soon = (what) => Promise.race([what, wait(4000).then(() => ({ status: "no answer in 4 seconds" }))]);
+  const at = await b.load();
+  const mine = await soon(b.save(add(at, { ...game("mine"), steam: ["111"] })));
+  assert.equal(mine.status, 200);
+  assert.equal((await soon(b.save({ ...add(at, { ...game("mine"), steam: ["111"], tags: ["co-op"] }), version: mine.version }))).status, 200);
+  const send = (path, body) => soon(b.call(path, { method: "POST", token: "test", body }));
+  assert.equal((await send("/api/suggestions", { items: [{ title: "Pick", steam: "222" }] })).status, 200);
+  assert.equal((await send("/api/tidy", { updates: [{ id: "g1", steam: ["333"] }] })).status, 200);
+  assert.deepEqual(titles(await b.load()), ["Pick", "Game 1", "Game 2", "mine", "Game 3"]);
+});
+
+test("a game Steam didn't answer about is looked up again at the next save", async () => {
+  const b = await start();
+  await b.call("/test/steam-down");
+  assert.equal((await b.save(add(await b.load(), { ...game("new"), steam: ["111"] }))).status, 200);
+  await wait(500);
+  await b.call("/test/steam-up");
+  assert.equal((await b.save(add(await b.load(), game("another")))).status, 200);
+  const app = await until(async () => (await b.call("/api/board")).steam.apps["111"]);
+  assert.deepEqual([app.price.final, app.name, app.proton.tier], ["$9.99", "Steam game 111", "gold"]);
+});
+
+test("ProtonDB never answering doesn't keep a new game's price away", async () => {
+  const b = await start();
+  await b.call("/test/protondb-down");
+  const asked = Date.now();
+  assert.equal((await b.save(add(await b.load(), { ...game("new"), steam: ["111"] }))).status, 200);
+  assert.ok(Date.now() - asked < 4000);
+  await wait(6000); // it's given up on after eight seconds
+  const app = await until(async () => (await b.call("/api/board")).steam.apps["111"]);
+  assert.equal(app.price.final, "$9.99");
+  assert.equal(app.proton, undefined);
+});
+
+test("a slow lookup doesn't undo what a later save's lookup found", async () => {
+  const b = await start();
+  await b.call("/test/protondb-down");
+  const first = await b.save(add(await b.load(), { ...game("one"), steam: ["111"] }));
+  await wait(500);
+  await b.call("/test/protondb-up");
+  const at = await b.load();
+  assert.equal(at.version, first.version);
+  assert.equal((await b.save(add(at, { ...game("two"), steam: ["222"] }))).status, 200);
+  const both = async () => { const { apps } = (await b.call("/api/board")).steam; return apps["111"] && apps["222"] && apps; };
+  await until(both);
+  await wait(9000); // the first save's lookup has given up on ProtonDB and stored its part
+  const apps = await both();
+  assert.deepEqual([apps["111"].proton.tier, apps["222"].price.final], ["gold", "$9.99"]);
 });
 
 test("Steam being down doesn't fail a save, or pass old prices off as new", async () => {
